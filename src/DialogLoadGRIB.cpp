@@ -1393,6 +1393,10 @@ void DialogLoadGRIB::slotParameterUpdated ()
     bool dwdCombo = comboModels
                     && (chkWaveSig->isChecked() || chkWaveSwell->isChecked()
                         || chkWaveWind->isChecked() || chkWaveTotal->isChecked());
+    // Grid points of the saved file: ICON-EU regridded to 0.0625 deg and cropped
+    // to the requested area (one node of margin per side, as GribCropper does).
+    qint64 iconPts = qMin<qint64>((qint64) ceil(fabs(xmax-xmin)/0.0625) + 2, 1377)
+                   * qMin<qint64>((qint64) ceil(fabs(ymax-ymin)/0.0625) + 1, 657);
     if (dwdDirect)
     {
         qint64 bytes = DwdWaveProvider::estimateBytes(waveModel,
@@ -1403,15 +1407,27 @@ void DialogLoadGRIB::slotParameterUpdated ()
     }
     else if (dwdCombo)
     {
-        // Both models are downloaded as whole files (ICON-EU European domain,
-        // GWAM global), for the forecast steps common to the two of them.
+        // The saved file holds ICON-EU and the wave fields cropped to the area.
         qint64 steps = DwdComboProvider::commonHours(waveModel, days, interval).size();
-        qint64 perStep = DwdIconProvider::bytesPerStep(pressure, wind, temp, humid,
-                                                       rain, cloud, GUSTsfc, snowDepth)
-                       + DwdWaveProvider::bytesPerStep(waveModel,
+        // wave grid points: EWAM 0.1 x 0.05 deg (measured), GWAM assumed 0.25 deg
+        double wavePts = iconPts * (waveModel == "EWAM" ? 0.784 : 0.0625);
+        double swhRef  = (double) DwdWaveProvider::bytesPerStep(waveModel, true, false, false, false, false);
+        double wavSel  = (double) DwdWaveProvider::bytesPerStep(waveModel,
                             chkWaveSig->isChecked(), chkWaveSwell->isChecked(),
                             chkWaveWind->isChecked(), chkWaveTotal->isChecked(), false);
+        qint64 perStep = DwdIconProvider::bytesPerStep(pressure, wind, temp, humid,
+                                                       rain, cloud, GUSTsfc, snowDepth, iconPts)
+                       + (qint64) (0.689 * wavePts * wavSel / swhRef);   // swh: 0.689 B/point
         estimate = (int) qMin<qint64>(steps * perStep, 2000000000LL);
+    }
+    else if (noProxy && atmosphericModel == "ICON-EU")
+    {
+        // ICON-EU alone: size of the cropped regular-grid file.
+        qint64 steps = DwdIconProvider::forecastHoursFor(days, interval).size();
+        qint64 perStep = DwdIconProvider::bytesPerStep(pressure, wind, temp, humid,
+                                                       rain, cloud, GUSTsfc, snowDepth, iconPts);
+        estimate = (atmEstimate == 0) ? 0
+                 : (int) qMin<qint64>(steps * perStep, 2000000000LL);
     }
     else
     {

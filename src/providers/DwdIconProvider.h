@@ -9,6 +9,7 @@ XyGrib: meteorological GRIB file viewer
 #include <QVector>
 #include <QStringList>
 #include <QPair>
+#include "IconRegrid.h"
 
 class DwdIconProvider : public AbstractGribProvider
 {
@@ -25,13 +26,15 @@ public:
     // Forecast hours published by ICON-EU for a request: hourly up to +78 h,
     // then 3-hourly up to +120 h when the interval allows it.
     static QVector<int> forecastHoursFor(int days, int interval);
-    // URL of one ICON-EU single-level file.
+    // URL of one ICON-EU single-level file in the native-grid tree of DWD
+    // (weather/nwp/v1/m/icon-eu). cycleDate is YYYYMMDD, cycleHour is HH.
     static QString urlFor(const QString &cycleDate, const QString &cycleHour,
                           const QString &param, int hour);
     // Bytes of one forecast step in the saved file (whole European domain),
     // from measured sizes; same parameter choice as the download.
     static qint64 bytesPerStep(bool pressure, bool wind, bool temp, bool humid,
-                               bool rain, bool cloud, bool gust, bool snowDepth);
+                               bool rain, bool cloud, bool gust, bool snowDepth,
+                                 qint64 npts);
 
 private slots:
     void slotFileFinished();
@@ -59,6 +62,11 @@ private:
 
     // For probing latest available cycle
     QList<QPair<QString,QString>> probeCandidates; // (date, hour)
+
+    // Native grid (CLAT, CLON) and conversion of each field to the regular grid
+    IconRegrid regrid;
+    int gridIndex;               // 0: CLAT, 1: CLON, 2: grid ready
+    QByteArray gridData[2];
 };
 
 #endif // DWD_ICON_PROVIDER_H

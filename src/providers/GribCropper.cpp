@@ -8,60 +8,13 @@
 #include <cstring>
 #include <utility>
 #include <vector>
+#include "GribBytes.h"
+
+using namespace GribBytes;
 
 namespace {
 
-typedef std::vector<unsigned char> Bytes;
-
 const int64_t FULL_CIRCLE = 360000000;  // micro-degrees
-
-//---------------------------------------------------------------------
-// Big-endian helpers (GRIB2 signed integers use sign and magnitude)
-//---------------------------------------------------------------------
-uint32_t getU16(const unsigned char *p)
-{
-    return (uint32_t(p[0]) << 8) | p[1];
-}
-
-uint32_t getU32(const unsigned char *p)
-{
-    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16)
-         | (uint32_t(p[2]) << 8) | p[3];
-}
-
-uint64_t getU64(const unsigned char *p)
-{
-    return (uint64_t(getU32(p)) << 32) | getU32(p + 4);
-}
-
-void putU32(unsigned char *p, uint32_t v)
-{
-    p[0] = (v >> 24) & 0xFF;
-    p[1] = (v >> 16) & 0xFF;
-    p[2] = (v >> 8) & 0xFF;
-    p[3] = v & 0xFF;
-}
-
-void putU64(unsigned char *p, uint64_t v)
-{
-    putU32(p, uint32_t(v >> 32));
-    putU32(p + 4, uint32_t(v & 0xFFFFFFFFu));
-}
-
-int64_t getS32(const unsigned char *p)
-{
-    uint32_t v = getU32(p);
-    int64_t m = v & 0x7FFFFFFFu;
-    return (v & 0x80000000u) ? -m : m;
-}
-
-void putS32(unsigned char *p, int64_t v)
-{
-    uint32_t m = uint32_t(v < 0 ? -v : v) & 0x7FFFFFFFu;
-    if (v < 0)
-        m |= 0x80000000u;
-    putU32(p, m);
-}
 
 int64_t wrap360(int64_t v)
 {
@@ -123,27 +76,6 @@ private:
 struct Area {
     int64_t west, east, south, north;  // micro-degrees, west <= east
 };
-
-struct Section {
-    const unsigned char *p;
-    size_t len;
-};
-
-void appendSection(Bytes &out, const unsigned char *p, size_t len)
-{
-    out.insert(out.end(), p, p + len);
-}
-
-void appendSection(Bytes &out, const Bytes &s)
-{
-    out.insert(out.end(), s.begin(), s.end());
-}
-
-// Sets the 4-byte section length at the start of s.
-void setSectionLength(Bytes &s)
-{
-    putU32(s.data(), uint32_t(s.size()));
-}
 
 //---------------------------------------------------------------------
 // Crops one GRIB2 message. Returns false when the message must be kept
