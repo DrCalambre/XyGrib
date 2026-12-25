@@ -91,6 +91,25 @@ The missing `aecunpack.c` reported in
 
 This fork's `main` is `frfa/main` plus this README, `BUILD-WINDOWS.md` and screenshots.
 
+## Acknowledgements
+
+Much of what XyGrib `main` offers today is the work of
+[savelov](https://github.com/savelov), including:
+
+- the Qt 6 port ([#32](https://github.com/frfa/XyGrib/pull/32)) and Wayland support
+  ([#33](https://github.com/frfa/XyGrib/pull/33))
+- continuous integration ([#34](https://github.com/frfa/XyGrib/pull/34))
+- smoother map dragging, panning and zooming
+  ([#37](https://github.com/frfa/XyGrib/pull/37),
+  [#42](https://github.com/frfa/XyGrib/pull/42),
+  [#44](https://github.com/frfa/XyGrib/pull/44),
+  [#45](https://github.com/frfa/XyGrib/pull/45),
+  [#46](https://github.com/frfa/XyGrib/pull/46))
+- fixes for map projection, ICON-EU, ECMWF downloads and more
+  ([all pull requests](https://github.com/frfa/XyGrib/pulls?q=is%3Apr+author%3Asavelov))
+
+Thanks as well to frfa for maintaining the project and reviewing these contributions.
+
 ## Data sources
 
 Wave and ICON data from [Deutscher Wetterdienst (DWD)](https://opendata.dwd.de/),
