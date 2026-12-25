@@ -12,13 +12,24 @@ which fetched the GRIB2 files with `filter_gfswave.pl` and respected NOMADS' req
 pacing by hand. That script kept the wave forecast usable in XyGrib until this fork's
 native provider took over.
 
-## What this fork adds## What this fork adds
+## What this fork adds
 
-All of the following is merged into [frfa/XyGrib](https://github.com/frfa/XyGrib) `main`;
-this fork tracks it.
+XyGrib can download open weather and wave models straight from the agencies that publish
+them, without relying on the legacy OpenGribs server.
 
-- **Native NOMADS GFS/GFS-Wave provider:** downloads GFS + WW3 wave files directly from
-  NOMADS, doing internally what the external script used to do. No wrapper needed.
+### Models available in [frfa/XyGrib](https://github.com/frfa/XyGrib) `main`
+
+| Source | Models |
+|---|---|
+| NOAA NOMADS | GFS, GFS-Wave (WW3) |
+| DWD Open Data | ICON, ICON-EU, GWAM and EWAM waves |
+| ECMWF Open Data | IFS 0.25°, including waves |
+| Météo-France | AROME, ARPEGE, ARPEGE-EU, MFWAM waves |
+
+### GFS and GFS-Wave details
+
+- **Native NOMADS provider:** does internally what the external script used to do. No
+  wrapper needed.
 - **NOMADS pacing:** enforces the 10 s between fetches requested by NOMADS (SCN 21-32),
   with a visible countdown in the download dialog and a progress bar that advances
   during the waits.
@@ -31,9 +42,18 @@ this fork tracks it.
 - **CCSDS (`grid_ccsds`) decoding:** fixes `aecunpack.c`, which mixed up the libaec flags
   and produced garbage values on CCSDS-packed GRIB2 files.
 
+## In review
+
+- [#47](https://github.com/frfa/XyGrib/pull/47): **AROME + MFWAM 0.025°**, combining
+  Météo-France's high-resolution atmosphere and waves in a single download. Not yet in
+  `main`.
+
 ## Upstream status
 
-All pull requests were merged into `frfa/XyGrib` `main`:
+Pull requests from this fork merged into `frfa/XyGrib` `main`. Other parts of `main`,
+including the Qt 6 port, are the work of the maintainer and other contributors.
+
+**GFS and GFS-Wave (NOMADS)**
 
 - [#4](https://github.com/frfa/XyGrib/pull/4): native NOMADS GFS + GFS-Wave provider
 - [#5](https://github.com/frfa/XyGrib/pull/5): CSNOW / CFRZR in the NOMADS filter URL
@@ -42,10 +62,40 @@ All pull requests were merged into `frfa/XyGrib` `main`:
 - [#8](https://github.com/frfa/XyGrib/pull/8): progress bar during the waits
 - [#10](https://github.com/frfa/XyGrib/pull/10): CCSDS decoding in `aecunpack.c`
 
+**Waves**
+
+- DWD GWAM / EWAM: [#13](https://github.com/frfa/XyGrib/pull/13),
+  [#14](https://github.com/frfa/XyGrib/pull/14),
+  [#15](https://github.com/frfa/XyGrib/pull/15),
+  [#16](https://github.com/frfa/XyGrib/pull/16),
+  [#18](https://github.com/frfa/XyGrib/pull/18)
+- ECMWF: [#29](https://github.com/frfa/XyGrib/pull/29)
+- Météo-France MFWAM: [#43](https://github.com/frfa/XyGrib/pull/43)
+
+**Fixes and improvements**
+
+- Map drawing: [#11](https://github.com/frfa/XyGrib/pull/11),
+  [#12](https://github.com/frfa/XyGrib/pull/12)
+- Download dialog and providers: [#24](https://github.com/frfa/XyGrib/pull/24),
+  [#25](https://github.com/frfa/XyGrib/pull/25),
+  [#26](https://github.com/frfa/XyGrib/pull/26),
+  [#27](https://github.com/frfa/XyGrib/pull/27),
+  [#28](https://github.com/frfa/XyGrib/pull/28),
+  [#35](https://github.com/frfa/XyGrib/pull/35),
+  [#38](https://github.com/frfa/XyGrib/pull/38),
+  [#40](https://github.com/frfa/XyGrib/pull/40),
+  [#41](https://github.com/frfa/XyGrib/pull/41)
+
 The missing `aecunpack.c` reported in
 [issue #9](https://github.com/frfa/XyGrib/issues/9) is also fixed upstream.
 
 This fork's `main` is `frfa/main` plus this README, `BUILD-WINDOWS.md` and screenshots.
+
+## Data sources
+
+Wave and ICON data from [Deutscher Wetterdienst (DWD)](https://opendata.dwd.de/),
+CC BY 4.0. Other model data belongs to NOAA, ECMWF and Météo-France, under their
+respective open-data terms.
 
 ## What about the script?
 
@@ -56,15 +106,14 @@ interactive use inside XyGrib, and scheduled/headless fetching outside it.
 
 ## Build and test (Linux)
 
-`main` builds out of the box from a clean clone (verified on antiX with Qt 5.15).
+Tested on antiX (Debian 13 "trixie") with Qt 6.8.2.
 
 ### 1. Install dependencies (Debian / antiX / derivatives)
 
 ```bash
 sudo apt update
 sudo apt install build-essential git cmake \
-    qtbase5-dev qttools5-dev-tools libqt5svg5-dev libqt5network5 \
-    libqt5printsupport5 libqt5serialport5-dev \
+    qt6-base-dev qt6-5compat-dev \
     libpng-dev libopenjp2-7-dev libnova-dev libproj-dev \
     zlib1g-dev libbz2-dev libaec-dev
 ```
@@ -98,7 +147,7 @@ The binary is at `build/src/XyGrib`.
 - The `build/` directory is created inside the repository (untracked by git). Build out
   of tree with `cmake -S . -B /tmp/xygrib-build` if you prefer to keep the working tree
   clean.
-- Swell support, the native provider, pacing and the CCSDS fix are all included in `main`.
+- Everything listed above as merged is included in `main`.
   The older `feature/*` and `fix-swell-241` branches are no longer needed.
 
 ## ❤️ Support
