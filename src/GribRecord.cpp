@@ -116,7 +116,7 @@ void  GribRecord::translateDataType ()
 				levelValue = 0;
 		}
         if (idModel==211) {
-            if (Di>=0.5)
+            if (Di>=0.2)
                 dataCenterModel = MF_ARPEGE;
             else
                 dataCenterModel = MF_ARPEGE_EU;
@@ -183,7 +183,10 @@ void  GribRecord::translateDataType ()
     //----------------------------------------------
     // DWD ICON Global and ICON-EU Nest
     //----------------------------------------------
-    else if (idCenter==78 && idGrid==255 )
+    // (by model number: files regridded by XyGrib from DWD's native grid,
+    // see IconRegridder, do not carry idGrid 255; this also leaves EWAM
+    // and GWAM below reachable)
+    else if (idCenter==78 && (idModel==1 || idModel==2))
     {
         if ( (getDataType()==GRB_CLOUD_TOT)
             && getLevelType()==LV_GND_SURF
@@ -191,7 +194,7 @@ void  GribRecord::translateDataType ()
                 levelType  = LV_ATMOS_ALL;
                 levelValue = 0;
         }
-        if ( (getDataType()==GRB_CAPE)
+        if ( (getDataType()==GRB_CAPE || getDataType()==GRB_CIN)
              && getLevelType()==LV_PRIVATE) {
             levelType = LV_GND_SURF;        // is actually ML multi-layer type data
         }
@@ -429,8 +432,11 @@ void  GribRecord::translateDataType ()
 	//------------------------------------------
     // PredictWind EMCWF grib1 Also ECMWF public data grib2
     // contributed by did-g
+    // IFS open data in GRIB2: the generating process changes with each IFS
+    // cycle, so any ECMWF GRIB2 atmospheric model (not the wave model 114)
     //------------------------
-    else if (idCenter==98 && (idModel==148 || idModel==149) && idGrid==255)
+    else if ((idCenter==98 && (idModel==148 || idModel==149) && idGrid==255)
+             || (idCenter==98 && editionNumber==2 && idModel!=114))
     {
         dataCenterModel = ECMWF;
         if (getDataType()==GRB_CLOUD_TOT
@@ -1436,7 +1442,7 @@ zuint GribRecord::periodSeconds(zuchar unit,zuchar P1,zuchar P2,zuchar range) {
         res = 0;
         ok = false;
     }
-    debug("id=%d: PDS (time range) b21=%d P1=%d P2=%d",id,range,P1,P2);
+    grib_debug("id=%d: PDS (time range) b21=%d P1=%d P2=%d",id,range,P1,P2);
     dur = 0;
     switch (range) {
         case 0:

@@ -118,6 +118,8 @@ void MapDrawer::initGraphicsParameters()
 
 	colorMapSmooth = Util::getSetting("colorMapSmooth", true).toBool();
     showWindArrows = Util::getSetting("showWindArrows", true).toBool();
+    // Was uninitialized; Terrain::setWaveArrowsType read it before any write.
+    showWaveArrowsType = Util::getSetting("waveArrowsType", GRB_TYPE_NOT_DEFINED).toInt();
     showBarbules  = Util::getSetting("showBarbules", true).toBool();
 
     showCurrentArrows  = Util::getSetting("showCurrentArrows", true).toBool();
@@ -211,7 +213,7 @@ void MapDrawer::draw_Map_Background(bool isEarthMapValid, Projection *proj)
 {
 
     delete imgAll;
-	imgAll = new QPixmap(proj->getW(), proj->getH());
+	imgAll = new QImage(proj->getW(), proj->getH(), QImage::Format_RGB32);
 	assert(imgAll);
 
 	QPainter pnt(imgAll);
@@ -221,7 +223,7 @@ void MapDrawer::draw_Map_Background(bool isEarthMapValid, Projection *proj)
 	{
 
         delete imgEarth;
-		imgEarth = new QPixmap(proj->getW(), proj->getH());
+		imgEarth = new QImage(proj->getW(), proj->getH(), QImage::Format_RGB32);
 		assert(imgEarth);
 
         if (gshhsReader.get() != nullptr)
@@ -232,23 +234,52 @@ void MapDrawer::draw_Map_Background(bool isEarthMapValid, Projection *proj)
 			gshhsReader.get()->drawContinents(pnt1, proj, seaColor, landColor);
 		}
 	}
-	pnt.drawPixmap(0,0, *imgEarth);
+	pnt.drawImage(0,0, *imgEarth);
+}
+//----------------------------------------------------------------------
+void MapDrawer::beginLines (Projection *proj)
+{
+	endLines();
+	if (linesOut == nullptr)
+		return;
+	*linesOut = MapLines();
+	linesDev.reset(new MapLinesRecorder(linesOut, proj->getW(), proj->getH()));
+	linesRec = new QPainter(linesDev.get());
+	linesRec->setBrush(Qt::NoBrush);
+}
+void MapDrawer::endLines ()
+{
+	delete linesRec;
+	linesRec = nullptr;
+	linesDev.reset();
+}
+void MapDrawer::recordLines (const QPen &pen, const std::function<void(QPainter&)> &draw)
+{
+	if (linesRec == nullptr)
+		return;
+	linesRec->setPen(pen);
+	linesRec->setBrush(Qt::NoBrush);
+	draw(*linesRec);
 }
 //----------------------------------------------------------------------
 void MapDrawer::draw_Map_Foreground(QPainter &pnt, Projection *proj)
 {
     if (gshhsReader.get() != nullptr)
 	{
+		GshhsReader *g = gshhsReader.get();
 		pnt.setPen(seaBordersPen);
-		gshhsReader.get()->drawSeaBorders(pnt, proj);
+		g->drawSeaBorders(pnt, proj);
+		recordLines(seaBordersPen, [&](QPainter &p) { g->drawSeaBorders(p, proj); });
 
 		if (showCountriesBorders) {
 			pnt.setPen(boundariesPen);
-			gshhsReader.get()->drawBoundaries(pnt, proj);
+			g->drawBoundaries(pnt, proj);
+			recordLines(boundariesPen, [&](QPainter &p) { g->drawBoundaries(p, proj); });
 		}
 		if (showRivers) {
 			pnt.setPen(riversPen);
-			gshhsReader.get()->drawRivers(pnt, proj);
+			g->drawRivers(pnt, proj);
+			recordLines(riversPen, [&](QPainter &p) { g->drawRivers(p, proj); });
 		}
 	}
 	if (showLonLatGrid) {
@@ -259,7 +290,9 @@ void MapDrawer::draw_Map_Foreground(QPainter &pnt, Projection *proj)
 		gisReader.get()->drawCountriesNames(pnt, proj);
 	}
 	if (showCitiesNamesLevel > 0) {
-		gisReader.get()->drawCitiesNames(pnt, proj, showCitiesNamesLevel);
+		if (labelsOut != nullptr)
+			*labelsOut = MapLabels();
+		gisReader.get()->drawCitiesNames(pnt, proj, showCitiesNamesLevel, labelsOut);
 	}
 }
 
@@ -278,17 +311,54 @@ void MapDrawer::draw_GSHHS (
 		// Dessin du fond de carte
 		//===================================================
 		draw_Map_Background (isEarthMapValid, proj);
+		if (plainOut != nullptr)
+			*plainOut = imgAll->copy();
+		beginLines(proj);
 		//===================================================
 		// Dessin des bordures et frontières
 		//===================================================
 		QPainter pnt (imgAll);
 		pnt.setRenderHint (QPainter::Antialiasing, true);
 		draw_Map_Foreground (pnt, proj);
+		endLines();
     }
     // Recopie l'image complète
-    pntGlobal.drawPixmap (0,0, *imgAll);
+    pntGlobal.drawImage (0,0, *imgAll);
 }
 
+//=======================================================================
+// Overview: the background layers only, into pnt (the images kept for
+// the map, imgEarth and imgAll, are left as they are)
+//=======================================================================
+void MapDrawer::draw_Overview (QPainter &pnt, Projection *proj,
+                               Projection *detail, GriddedPlotter *plotter,
+                               double lineScale)
+{
+    // as wide as on the map once enlarged (a width of 0 is 1 pixel)
+    auto thinner = [lineScale](QPen pen) {
+        pen.setWidthF(qMax(pen.widthF(), 1.0) * lineScale);
+        return pen;
+    };
+    GshhsReader *gshhs = gshhsReader.get();
+    if (gshhs != nullptr) {
+        gshhs->holdQuality (detail);
+        pnt.setRenderHint (QPainter::Antialiasing, false);
+        gshhs->drawBackground (pnt, proj, seaColor, backgroundColor);
+        gshhs->drawContinents (pnt, proj, seaColor, landColor);
+    }
+    pnt.setRenderHint (QPainter::Antialiasing, true);
+    if (plotter != nullptr && plotter->isReaderOk())
+        plotter->draw_ColoredMapPlain (colorMapData, colorMapSmooth, pnt, proj);
+    if (gshhs != nullptr) {
+        pnt.setPen (thinner(seaBordersPen));
+        gshhs->drawSeaBorders (pnt, proj);
+        if (showCountriesBorders) {
+            pnt.setPen (thinner(boundariesPen));
+            gshhs->drawBoundaries (pnt, proj);
+        }
+        gshhs->releaseQuality ();
+    }
+}
 //=======================================================================
 // Gridded data
 //=======================================================================
@@ -306,6 +376,7 @@ void MapDrawer::draw_GSHHS_and_GriddedData (
 		// Dessin du fond de carte
 		//===================================================
 		draw_Map_Background (isEarthMapValid, proj);
+		beginLines(proj);
 		//===================================================
 		// Dessin des données Meteo
 		//===================================================
@@ -317,6 +388,7 @@ void MapDrawer::draw_GSHHS_and_GriddedData (
 		// Dessin des bordures et frontières
 		//===================================================
 		draw_Map_Foreground(pnt, proj);
+		endLines();
 
 		//===================================================
 		// Cartouche
@@ -325,7 +397,7 @@ void MapDrawer::draw_GSHHS_and_GriddedData (
 			draw_Cartouche_Gridded (pnt, proj, plotter);
     }
     // Recopie l'image complète
-    pntGlobal.drawPixmap(0,0, *imgAll);
+    pntGlobal.drawImage(0,0, *imgAll);
 }
 //===================================================================
 void MapDrawer::addUsedDataCenterModel (const DataCode &dtc, GriddedPlotter *plotter)
@@ -481,6 +553,8 @@ void MapDrawer::draw_MeteoData_Gridded
 	// draw complete colored map
 	//-------------------------------------------------------
 	plotter->draw_ColoredMapPlain (colorMapData, colorMapSmooth,pnt,proj);
+	if (plainOut != nullptr && pnt.device() == imgAll)
+		*plainOut = imgAll->copy();
 	addUsedDataCenterModel (colorMapData, plotter);
 	//-------------------------------------------------------
 
@@ -508,6 +582,7 @@ void MapDrawer::draw_MeteoData_Gridded
 		plotter->complete_listIsolines (&listIsobars, dtc,
 						   84000, 112000, isobarsStep*100, proj);
         plotter->draw_listIsolines (listIsobars, pnt,proj);
+        recordLines (isobarsPen, [&](QPainter &p) { plotter->draw_listIsolines (listIsobars, p, proj); });
 	}
 
 	if (showIsotherms0) {
@@ -517,6 +592,7 @@ void MapDrawer::draw_MeteoData_Gridded
 		plotter->complete_listIsolines (&listIsotherms0, dtc,
 						   0, 15000, isotherms0Step, proj);
         plotter->draw_listIsolines (listIsotherms0, pnt,proj);
+        recordLines (isotherms0Pen, [&](QPainter &p) { plotter->draw_listIsolines (listIsotherms0, p, proj); });
 	}
 
 	if (showGeopotential) {
@@ -526,6 +602,7 @@ void MapDrawer::draw_MeteoData_Gridded
 						   geopotentialData,
 						   geopotentialMin, geopotentialMax, geopotentialStep, proj);
         plotter->draw_listIsolines (listGeopotential, pnt,proj);
+        recordLines (geopotentialsPen, [&](QPainter &p) { plotter->draw_listIsolines (listGeopotential, p, proj); });
 	}
 	
 	if (showIsotherms) {
@@ -535,6 +612,7 @@ void MapDrawer::draw_MeteoData_Gridded
 		plotter->complete_listIsolines (&listIsotherms, dtc,
 						   -140+273.15, 80+273.15, isotherms_Step, proj);
         plotter->draw_listIsolines (listIsotherms, pnt,proj);
+        recordLines (isotherms_Pen, [&](QPainter &p) { plotter->draw_listIsolines (listIsotherms, p, proj); });
 	}
 	
 	if (showLinesThetaE) {
@@ -544,6 +622,7 @@ void MapDrawer::draw_MeteoData_Gridded
 		plotter->complete_listIsolines (&listLinesThetaE, dtc,
 						   -80+273.15, 140+273.15, linesThetaE_Step, proj);
         plotter->draw_listIsolines (listLinesThetaE, pnt,proj);
+        recordLines (linesThetaE_Pen, [&](QPainter &p) { plotter->draw_listIsolines (listLinesThetaE, p, proj); });
 	}
 
 	if (showWaveArrowsType != GRB_TYPE_NOT_DEFINED && hasWaveForArrows) {
@@ -737,11 +816,11 @@ void MapDrawer::draw_Cartouche_Gridded
 		//---------------------------------------------------------
         QString  tval2 = Util::formatDateTimeLong(plotter->getCurrentDate());
 		n +=  datalist.size();
-		w1 = fmbig.width(tval2)+5;
+		w1 = fmbig.horizontalAdvance(tval2)+5;
 		w2 = 0;
 		// get largest string data
 		for (int i = 0; i < datalist.size(); i++) {
-        	int t = fmsmall.width (datalist.at(i))+5;
+        	int t = fmsmall.horizontalAdvance(datalist.at(i))+5;
 			if (t>w2)
 				w2 = t;
 		}
@@ -781,7 +860,7 @@ void MapDrawer::draw_Cartouche_Gridded
 			pnt.setFont (fontdate);
 			w = 0;  // get largest string data
 			for (int i = 0; i < datalist.size(); i++) {
-				int t = fmdate.width (datalist.at(i))+5;
+				int t = fmdate.horizontalAdvance(datalist.at(i))+5;
 				if (t>w)
 					w = t;
 			}
@@ -803,7 +882,7 @@ void MapDrawer::draw_Cartouche_Gridded
 		//--------------------------------------------------
         QString sign = tr("XyGrib");
         pnt.setFont(fontsign);
-		w = fmsign.width(sign)+5;
+		w = fmsign.horizontalAdvance(sign)+5;
 		dy = fontsign.pointSize()+1;
         h = dy+2;
         x = QApplication::isRightToLeft() ? 0 : proj->getW() - w;

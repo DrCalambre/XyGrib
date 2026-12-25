@@ -186,6 +186,11 @@ class GriddedPlotter :
 						std::vector <IsoLine *> & listIsolines,
 						QPainter &pnt, const Projection *proj);
 
+        // Size of the view the labels are spaced for (0: the projection's
+        // size). The map image can be wider than the view (margins): the
+        // labels must not move when it is.
+        void setLabelViewPixels (int px)  { labelViewPixels = px; }
+
         void draw_listIsolines_labels (
 						std::vector <IsoLine *> & listIsolines,
 						double coef, 
@@ -257,6 +262,10 @@ class GriddedPlotter :
         void    drawCurrentArrow (QPainter &pnt, int i, int j, double vx, double vy);
 
 		//-----------------------------------------------------------------
+		template <class ValueAt>
+		void  fillColorMap (QPainter &pnt, const Projection *proj, bool smooth,
+				QRgb (DataColors::*function_getColor) (double v, bool smooth),
+				ValueAt valueAt);
 		void  drawColorMapGeneric_1D (
 				QPainter &pnt, const Projection *proj, bool smooth,
 				DataCode dtc,
@@ -286,6 +295,7 @@ class GriddedPlotter :
 
 		
 	private:
+        int labelViewPixels = 0;
         int    windArrowSize;         // longueur des flèches
         int    windBarbuleSize;       // longueur des flèches
 

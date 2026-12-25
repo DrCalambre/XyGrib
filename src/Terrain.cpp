@@ -27,9 +27,18 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <QMessageBox>
 
 #include "Terrain.h"
+#include "LonLatGrid.h"
 #include "Orthodromie.h"
 #include "Font.h"
 #include "DataQString.h"
+#include <cmath>
+#if defined(Q_OS_LINUX) || defined(Q_OS_ANDROID)
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#elif defined(Q_OS_WIN)
+#include <windows.h>
+#endif
 
 //---------------------------------------------------------
 // Constructeur
@@ -58,6 +67,41 @@ Terrain::Terrain (QWidget *parent, Projection *proj, std::shared_ptr<GshhsReader
     timerZoomWheel->setSingleShot(true);
     connect(timerZoomWheel, SIGNAL(timeout()), this, SLOT(slotTimerZoomWheel()));
     deltaZoomWheel = 1.0;
+
+    // once the map is drawn without a margin (data, date...) and left
+    // alone: draw it again with the margin, ready for a drag
+    timerMarginRender = new QTimer(this);
+    timerMarginRender->setSingleShot(true);
+    connect(timerMarginRender, &QTimer::timeout, this, [this]() {
+        if (shown.valid && shown.margin.isNull() && !mustRedraw) {
+            viewDirty = true;
+            startRender();
+        }
+    });
+    viewDirty = false;
+    renderRunning = false;
+    renderGen = 0;
+    renderHold = 0;
+    lastPaintRendered = false;
+    for (double &k : earthKey)
+        k = 0;
+    lastFullDrawMs = 30;
+    nbFullDraws = 0;
+    nbUncoveredPaints = 0;
+    uncoveredMax = 0;
+    lastRenderOverview = false;
+    plainShown = false;
+    sinceContentChange.start();
+    // the overview once the map is left alone for a moment: changes made
+    // one after the other (dates...) do not wait for it
+    timerOverview = new QTimer(this);
+    timerOverview->setSingleShot(true);
+    connect(timerOverview, &QTimer::timeout, this, [this]() { startRender(); });
+    nbOverviewDraws = 0;
+    nbOverviewPaints = 0;
+    dragClock.start();
+    lastDragMs = 0;
+    dragVX = dragVY = 0;
     
 	//---------------------------------------------------
 	drawer = new MapDrawer(gshhsReader);
@@ -100,7 +144,8 @@ Terrain::Terrain (QWidget *parent, Projection *proj, std::shared_ptr<GshhsReader
 }
 //-------------------------------------------
 void Terrain::updateGraphicsParameters()
-{            
+{
+    waitForRender();
     drawer->updateGraphicsParameters();
 	if (griddedPlot)
 		griddedPlot->updateGraphicsParameters();
@@ -110,44 +155,33 @@ void Terrain::updateGraphicsParameters()
 }
 //-------------------------------------------------------
 void Terrain::createCrossCursor ()
-{            
+{
 	//---------------------------------------------------
-	// Define new cross cursor, more visible
+	// Cross cursor with a transparent background.
+	// The 2021 Wayland workaround filled a QPixmap with Qt::color0 (black)
+	// and relied on a mask. On Wayland the mask is often ignored, so the
+	// whole 32x32 square showed as a black background behind the cross.
+	// Draw into an ARGB pixmap instead: transparent everywhere except the
+	// cross, with a white halo so it stays visible on any map colour.
 	//---------------------------------------------------
-/*		* B=1 and M=1 gives black.
-		* B=0 and M=1 gives white.
-		* B=0 and M=0 gives transparent.
-		* B=1 and M=0 gives an XOR'd result.*/
-    QPixmap *crossBits = new QPixmap(32,32);
-	QBitmap *crossMask = new QBitmap(32,32);
-    crossBits->fill(Qt::color0);
- 	crossMask->clear();
-	QPainter pb (crossBits);
-	QPainter pm (crossMask);
-	QPen pen1(Qt::color1);
-	pen1.setWidth(1);
-	pb.setPen(pen1);
-	pb.drawLine(6,16, 26,16);
-	pb.drawLine(16,6, 16,26);
-	pm.setPen(pen1);
-	 // black
-	pm.drawLine(6,16, 26,16);
-	pm.drawLine(16,6, 16,26);
-	// white
-	pm.drawLine(6,15, 26,15);
-	pm.drawLine(6,17, 26,17);
-	
-	pm.drawLine(15,6, 15,26);
-	pm.drawLine(17,6, 17,26);
-	
-	pb.end();
-	pm.end();
+    QPixmap cross(32, 32);
+    cross.fill(Qt::transparent);
+    QPainter p(&cross);
+    p.setRenderHint(QPainter::Antialiasing, false);
+    // white halo
+    p.setPen(QPen(Qt::white, 3));
+    p.drawLine(6, 16, 26, 16);
+    p.drawLine(16, 6, 16, 26);
+    // black cross
+    p.setPen(QPen(Qt::black, 1));
+    p.drawLine(6, 16, 26, 16);
+    p.drawLine(16, 6, 16, 26);
+    p.end();
 
-    crossBits->setMask(*crossMask);
-    myCrossCursor = QCursor(*crossBits);
-    
+    myCrossCursor = QCursor(cross, 16, 16);
+
     int v = 180;
-    selectColor     = QColor(v,v,v);
+    selectColor = QColor(v, v, v);
     setCursor(myCrossCursor);
 }
 
@@ -216,6 +250,359 @@ void Terrain::draw_Orthodromie(QPainter &pnt)
 }
 
 //---------------------------------------------------------
+// Map drawn in the background while dragging / wheel-zooming
+//---------------------------------------------------------
+Terrain::~Terrain()
+{
+    if (renderThread.joinable())
+        renderThread.join();
+}
+//---------------------------------------------------------
+// Margin drawn around the view: what a fast drag uncovers while the next
+// image is being drawn.
+int Terrain::renderMargin() const
+{
+    return qBound(32, qMin(width(), height()) / 6, 256) & ~1;
+}
+//---------------------------------------------------------
+// Extra margin on the side a drag is uncovering: how far the drag goes at
+// its current speed while the next image is drawn and then shown (until
+// the one after it is ready), about two drawing times. Even, so that the
+// image's centre stays on a whole pixel. Zero when not dragging.
+QPoint Terrain::dragAhead() const
+{
+    if (!isDraggingMapEnCours || dragClock.elapsed() - lastDragMs > 100)
+        return QPoint();
+    const double ms = 2 * lastFullDrawMs + 16;
+    const int maxX = width() / 2, maxY = height() / 2;
+    const int ax = qBound(-maxX, int(std::lround(dragVX * ms)), maxX) & ~1;
+    const int ay = qBound(-maxY, int(std::lround(dragVY * ms)), maxY) & ~1;
+    return QPoint(ax, ay);
+}
+//---------------------------------------------------------
+// Draws the map for rproj (the view vproj, with margins around it; the
+// view's top left corner is at margin in the image) into out. Runs in the
+// render thread, or in the interface thread when none is running: the
+// drawer, the plotter and the coastlines are used by one at a time.
+void Terrain::renderMap (Projection *rproj, Projection *vproj,
+                         QPoint margin, bool earthValid,
+                         const QTransform &frame, MapImage *out)
+{
+    QElapsedTimer t;
+    t.start();
+    // the earth image kept in the drawer is for the last view drawn
+    const double key[5] = { rproj->getCX(), rproj->getCY(), rproj->getScale(),
+                            double(rproj->getW()), double(rproj->getH()) };
+    if (!std::equal(key, key + 5, earthKey))
+        earthValid = false;
+    std::copy(key, key + 5, earthKey);
+
+    out->map = QImage(rproj->getW(), rproj->getH(), QImage::Format_RGB32);
+    out->margin = margin;
+    out->place = QTransform::fromTranslate(-margin.x(), -margin.y());
+    out->isOverview = false;
+    out->frame = frame;
+    out->cartouche = QImage();
+    out->cartoucheRect = QRect();
+    const bool grib = currentFileType == DATATYPE_GRIB && griddedPlot != nullptr;
+    out->plain = QImage();
+    drawer->plainOut = &out->plain;
+    out->lines = MapLines();
+    drawer->linesOut = &out->lines;
+    out->labels = MapLabels();
+    drawer->labelsOut = &out->labels;
+    {
+        QPainter pnt (&out->map);
+        // the plotter is not set while a file is being loaded: draw only the map
+        if (grib) {
+            // labels spaced for the view, whatever the margins
+            griddedPlot->setLabelViewPixels (vproj->getW() * vproj->getH());
+            drawer->draw_GSHHS_and_GriddedData (pnt, true, earthValid, rproj, griddedPlot, false);
+            griddedPlot->setLabelViewPixels (0);
+        }
+        else
+            drawer->draw_GSHHS (pnt, true, earthValid, rproj);
+    }
+    drawer->plainOut = nullptr;
+    drawer->linesOut = nullptr;
+    drawer->labelsOut = nullptr;
+    // The cartouche (date, data, layers) has its own image of the view's
+    // size: it stays in its corner while the map image is moved.
+    if (grib && drawCartouche && griddedPlot->isReaderOk()) {
+        const int visW = vproj->getW(), visH = vproj->getH();
+        QImage img (visW, visH, QImage::Format_ARGB32_Premultiplied);
+        img.fill (Qt::transparent);
+        {
+            QPainter pnt (&img);
+            drawer->draw_Cartouche_Gridded (pnt, vproj, griddedPlot);
+        }
+        // only the part drawn is copied to the screen
+        int x0 = visW, y0 = visH, x1 = -1, y1 = -1;
+        for (int y = 0; y < visH; y++) {
+            const QRgb *line = reinterpret_cast<const QRgb*>(img.constScanLine(y));
+            for (int x = 0; x < visW; x++)
+                if (qAlpha(line[x])) {
+                    x0 = qMin(x0, x); x1 = qMax(x1, x);
+                    y0 = qMin(y0, y); y1 = qMax(y1, y);
+                }
+        }
+        if (x1 >= 0) {
+            out->cartouche = img;
+            out->cartoucheRect = QRect(QPoint(x0, y0), QPoint(x1, y1));
+        }
+    }
+    out->ms = t.nsecsElapsed() / 1e6;
+    out->valid = true;
+}
+static void lowerThreadPriority();
+//---------------------------------------------------------
+// Draws the overview for oproj into out (render thread, as renderMap).
+void Terrain::renderOverview (Projection *oproj, Projection *detail,
+                              QTransform place, const QTransform &frame,
+                              MapImage *out)
+{
+    const double k = std::sqrt(std::abs(place.determinant()));
+    QElapsedTimer t;
+    t.start();
+    out->map = QImage(oproj->getW(), oproj->getH(), QImage::Format_RGB32);
+    out->map.fill (drawer->seaColor);
+    {
+        QPainter pnt (&out->map);
+        const bool grib = currentFileType == DATATYPE_GRIB && griddedPlot != nullptr;
+        drawer->draw_Overview (pnt, oproj, detail, grib ? griddedPlot : nullptr,
+                               k > 0 ? 1 / k : 1);
+    }
+    out->margin = QPoint();
+    out->place = place;
+    out->isOverview = true;
+    out->frame = frame;
+    out->cartouche = QImage();
+    out->cartoucheRect = QRect();
+    out->ms = t.nsecsElapsed() / 1e6;
+    out->valid = true;
+}
+//---------------------------------------------------------
+// The overview is drawn again when there is none (changed data, date,
+// layers...), when the view is less than half a view from its edge, or
+// zoomed in more than 1.5 times since (too blurred).
+bool Terrain::overviewDue() const
+{
+    if (!overview.valid)
+        return true;
+    if (overview.frame == viewTransform)	// drawn for this view: as good as it gets
+        return false;
+    const QTransform t = overview.place * overview.frame.inverted() * viewTransform;
+    const double k = std::sqrt(std::abs(overview.place.determinant()));
+    if (std::sqrt(std::abs(t.determinant())) > 1.5 * k)
+        return true;
+    const int W = width(), H = height();
+    const QRectF need = QRectF(rect()).adjusted(-W/2, -H/2, W/2, H/2);
+    return !t.mapRect(QRectF(overview.map.rect())).contains(need);
+}
+//---------------------------------------------------------
+void Terrain::startOverviewRender()
+{
+    const int W = width(), H = height();
+    if (W < 4 || H < 4)
+        return;
+    Projection *detail = proj->clone();
+    Projection *oproj = proj->clone();
+    // same size as the view, a third of the scale: 3x3 views around it
+    oproj->setScale (proj->getScale() / 3);
+    const double k = proj->getScale() / oproj->getScale();
+    // around the view's centre (lines are drawn at the pixels' corners:
+    // position i of a projection is at i in both images)
+    const QTransform place = QTransform::fromTranslate(-(W/2), -(H/2))
+                           * QTransform::fromScale(k, k)
+                           * QTransform::fromTranslate(W/2, H/2);
+    const QTransform frame = viewTransform;
+    renderRunning = true;
+    lastRenderOverview = true;
+    plainShown = false;
+    const quint64 gen = ++renderGen;
+    renderThread = std::thread([this, oproj, detail, place, frame, gen]() {
+        lowerThreadPriority();
+        renderOverview (oproj, detail, place, frame, &rendered);
+        delete oproj;
+        delete detail;
+        QMetaObject::invokeMethod (this, [this, gen]() {
+            if (gen == renderGen)
+                waitForRender();
+            startRender();
+        }, Qt::QueuedConnection);
+    });
+}
+//---------------------------------------------------------
+// The interface thread first: on a slow or busy machine, moves are shown
+// at once and the drawing takes what is left. Threads started by this one
+// (colour map) inherit it on Linux and Android.
+static void lowerThreadPriority()
+{
+#if defined(Q_OS_LINUX) || defined(Q_OS_ANDROID)
+    setpriority(PRIO_PROCESS, (id_t) syscall(SYS_gettid), 10);
+#elif defined(Q_OS_WIN)
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+}
+//---------------------------------------------------------
+// Starts drawing the current view in the background, if it has moved and
+// nothing is being drawn. A change that needs drawing in the interface
+// thread (mustRedraw) is left to paintEvent.
+void Terrain::startRender()
+{
+    if (renderRunning || renderHold > 0)
+        return;
+    if (mustRedraw || !shown.valid) {
+        if (viewDirty)
+            update();
+        return;
+    }
+    // The overview: when the map is left alone, or during a drag that
+    // went past the margin and the overview (every other drawing then, the
+    // map image first; a slower drag, within the margin, needs none; an
+    // image without margin, just after a change, is followed by one with)
+    if (overviewDue()) {
+        if (isDraggingMapEnCours && viewDirty && !lastRenderOverview && plainShown
+                && !shown.margin.isNull()) {
+            startOverviewRender();
+            return;
+        }
+        if (!viewDirty && !isDraggingMapEnCours && !timerZoomWheel->isActive()) {
+            const qint64 quiet = 500 - sinceContentChange.elapsed();
+            if (quiet > 0)
+                timerOverview->start(int(quiet));
+            else
+                startOverviewRender();
+            return;
+        }
+    }
+    if (!viewDirty)
+        return;
+    lastRenderOverview = false;
+    const int M = renderMargin();
+    const int W = width(), H = height();
+    // wider on the side a drag is uncovering
+    const QPoint ahead = dragAhead();
+    const QPoint margin (M + qMax(ahead.x(), 0), M + qMax(ahead.y(), 0));
+    const int extraW = 2*M + qAbs(ahead.x()), extraH = 2*M + qAbs(ahead.y());
+    Projection *vproj = proj->clone();
+    Projection *rproj = proj->clone();
+    rproj->setScreenSize (W + extraW, H + extraH);	// same centre
+    // the view's centre where the view goes in the image (whole pixels)
+    rproj->translateScreen (ahead.x() / 2, ahead.y() / 2);
+    const bool earthValid = isEarthMapValid;
+    isEarthMapValid = true;
+    viewDirty = false;
+    const QTransform frame = viewTransform;
+    renderRunning = true;
+    const quint64 gen = ++renderGen;
+    renderThread = std::thread([this, rproj, vproj, margin, earthValid, frame, gen]() {
+        lowerThreadPriority();
+        renderMap (rproj, vproj, margin, earthValid, frame, &rendered);
+        delete rproj;
+        delete vproj;
+        // back in the interface thread: show it, draw the next view
+        QMetaObject::invokeMethod (this, [this, gen]() {
+            if (gen == renderGen)	// not a newer drawing started since
+                waitForRender();
+            startRender();
+        }, Qt::QueuedConnection);
+    });
+}
+//---------------------------------------------------------
+// Waits for the background drawing (if any) and shows its image. Called
+// before changing what the drawing uses (drawer, plotter, file...).
+void Terrain::waitForRender()
+{
+    if (!renderRunning)
+        return;
+    renderThread.join();
+    renderRunning = false;
+    adoptRender();
+}
+//---------------------------------------------------------
+void Terrain::adoptRender()
+{
+    if (rendered.isOverview) {
+        overview = rendered;
+        rendered = MapImage();
+        nbOverviewDraws ++;
+        update();
+        return;
+    }
+    shown = rendered;
+    rendered = MapImage();
+    plainShown = false;	// judged again with this image
+    nbFullDraws ++;
+    lastFullDrawMs = shown.ms;
+    if (!viewDirty && shown.frame == viewTransform) {
+        // up to date: back to the identity, no rounding piling up; the
+        // overview stays where it is on the screen
+        if (overview.valid)
+            overview.frame = (overview.frame.inverted() * viewTransform).inverted();
+        viewTransform = QTransform();
+        shown.frame = QTransform();
+    }
+    update();
+}
+//---------------------------------------------------------
+void Terrain::finishRendering()
+{
+    waitForRender();
+    if (viewDirty) {
+        startRender();
+        waitForRender();
+    }
+    if (mustRedraw || !shown.valid)
+        repaint();
+}
+//---------------------------------------------------------
+void Terrain::holdRendering(bool hold)
+{
+    if (hold) {
+        waitForRender();
+        renderHold ++;
+    }
+    else if (renderHold > 0) {
+        renderHold --;
+        startRender();
+    }
+}
+//---------------------------------------------------------
+bool Terrain::isPreviewing() const
+{
+    return !lastPaintRendered && shown.valid
+            && (viewDirty || renderRunning || !(shown.frame == viewTransform));
+}
+//---------------------------------------------------------
+void Terrain::movePOIs()
+{
+	QList<POI*> lpois = getListPOIs();
+	for (auto lpoi : lpois) {
+		lpoi->setProjection(proj);
+	}
+}
+//---------------------------------------------------------
+// After a drag or wheel step (proj already moved, viewTransform too)
+void Terrain::viewMoved()
+{
+    viewDirty = true;
+    movePOIs();
+    update();
+    startRender();
+}
+//---------------------------------------------------------
+// End of a drag / of wheel-zooming: keep the view
+void Terrain::commitView()
+{
+    Util::setSetting("projectionCX", proj->getCX(), false);
+    Util::setSetting("projectionCY", proj->getCY(), false);
+    Util::setSetting("projectionScale",  proj->getScale());
+    movePOIs();
+    startRender();
+}
+
+//---------------------------------------------------------
 void Terrain::indicateWaitingMap()
 {
     pleaseWait = true;   // Affiche un message d'attente
@@ -224,6 +611,8 @@ void Terrain::indicateWaitingMap()
 //-------------------------------------------------------
 void Terrain::setProjection(Projection *proj)
 { 
+    waitForRender();
+    timerZoomWheel->stop();
     indicateWaitingMap();
     this->proj = proj;
     proj->setScreenSize( width(), height());
@@ -243,6 +632,7 @@ void Terrain::setProjection(Projection *proj)
 
 //=========================================================
 void Terrain::setDrawRivers(bool b) {
+    waitForRender();
     if (drawer->showRivers != b) {
         drawer->showRivers = b;
         Util::setSetting("showRivers", b);
@@ -252,6 +642,7 @@ void Terrain::setDrawRivers(bool b) {
 }
 //-------------------------------------------------------
 void Terrain::setDrawLonLatGrid(bool b) {
+    waitForRender();
     if (drawer->showLonLatGrid != b) {
         drawer->showLonLatGrid = b;
         Util::setSetting("showLonLatGrid", b);
@@ -261,6 +652,7 @@ void Terrain::setDrawLonLatGrid(bool b) {
 }
 //-------------------------------------------------------
 void Terrain::slotTemperatureLabels(bool b) {
+    waitForRender();
     if (drawer->showTemperatureLabels != b) {
         drawer->showTemperatureLabels = b;
         Util::setSetting("showTemperatureLabels", b);
@@ -279,6 +671,7 @@ void Terrain::setDrawOrthodromie(bool b) {
 }
 //-------------------------------------------------------
 void Terrain::setDrawCountriesBorders(bool b) {
+    waitForRender();
     if (drawer->showCountriesBorders != b) {
         drawer->showCountriesBorders = b;
         Util::setSetting("showCountriesBorders", b);
@@ -288,6 +681,7 @@ void Terrain::setDrawCountriesBorders(bool b) {
 }
 //-------------------------------------------------------
 void Terrain::setCountriesNames(bool b) {
+    waitForRender();
     if (drawer->showCountriesNames != b) {
         drawer->showCountriesNames = b;
         Util::setSetting("showCountriesNames", b);
@@ -297,6 +691,7 @@ void Terrain::setCountriesNames(bool b) {
 }
 //-------------------------------------------------------
 void Terrain::setCitiesNamesLevel  (int level) {
+    waitForRender();
     if (drawer->showCitiesNamesLevel != level) {
         drawer->showCitiesNamesLevel = level;
         Util::setSetting("showCitiesNamesLevel", level);
@@ -306,6 +701,7 @@ void Terrain::setCitiesNamesLevel  (int level) {
 }
 //-------------------------------------------------------
 void Terrain::setWaveArrowsType  (int type) {
+    waitForRender();
     if (drawer->showWaveArrowsType != type) {
         drawer->showWaveArrowsType = type;
         Util::setSetting("waveArrowsType", type);
@@ -315,6 +711,7 @@ void Terrain::setWaveArrowsType  (int type) {
 }
 //-------------------------------------------------------
 void Terrain::setMapQuality (int q) {
+    waitForRender();
     indicateWaitingMap();
     if (quality != q) {
         if (drawer->gshhsReader.get() == nullptr)
@@ -333,6 +730,7 @@ void Terrain::setMapQuality (int q) {
 }
 //-------------------------------------------------------
 void Terrain::setDuplicateMissingWaveRecords (bool b) {
+    waitForRender();
     if (duplicateMissingWaveRecords != b) {
         duplicateMissingWaveRecords = b;
         Util::setSetting("duplicateMissingWaveRecords", b);
@@ -343,6 +741,7 @@ void Terrain::setDuplicateMissingWaveRecords (bool b) {
 }
 //-------------------------------------------------------
 void Terrain::setDuplicateFirstCumulativeRecord (bool b) {
+    waitForRender();
     if (duplicateFirstCumulativeRecord != b) {
         duplicateFirstCumulativeRecord = b;
         Util::setSetting("duplicateFirstCumulativeRecord", b);
@@ -353,6 +752,7 @@ void Terrain::setDuplicateFirstCumulativeRecord (bool b) {
 }
 //-------------------------------------------------------
 void Terrain::setInterpolateMissingRecords (bool b) {
+    waitForRender();
     if (interpolateMissingRecords != b) {
         interpolateMissingRecords = b;
         Util::setSetting("interpolateMissingRecords", b);
@@ -363,6 +763,7 @@ void Terrain::setInterpolateMissingRecords (bool b) {
 }
 //-------------------------------------------------------
 void Terrain::setInterpolateValues (bool b) {
+    waitForRender();
     if (interpolateValues != b) {
         interpolateValues = b;
         Util::setSetting("interpolateValues", b);
@@ -373,6 +774,7 @@ void Terrain::setInterpolateValues (bool b) {
 }
 //-------------------------------------------------------
 void Terrain::setWindArrowsOnGribGrid (bool b) {
+    waitForRender();
     if (windArrowsOnGribGrid != b) {
         windArrowsOnGribGrid = b;
         Util::setSetting("windArrowsOnGribGrid", b);
@@ -384,6 +786,7 @@ void Terrain::setWindArrowsOnGribGrid (bool b) {
 //-------------------------------------------------------
 void Terrain::setColorMapData (const DataCode &dtc)
 {
+    waitForRender();
 	//DBGQS (DataCodeStr::toString (dtc));
     if (drawer)
     {
@@ -401,6 +804,7 @@ void Terrain::setColorMapData (const DataCode &dtc)
 }
 //-------------------------------------------------------
 void Terrain::setCurrentArrowsOnGribGrid (bool b) {
+    waitForRender();
     if (currentArrowsOnGribGrid != b) {
         currentArrowsOnGribGrid = b;
         Util::setSetting("currentArrowsOnGribGrid", b);
@@ -411,6 +815,7 @@ void Terrain::setCurrentArrowsOnGribGrid (bool b) {
 }
 //-------------------------------------------------------
 void Terrain::setColorMapSmooth (bool b) {
+    waitForRender();
     if (drawer->colorMapSmooth != b) {
         drawer->colorMapSmooth = b;
         Util::setSetting("colorMapSmooth", b);
@@ -420,6 +825,7 @@ void Terrain::setColorMapSmooth (bool b) {
 }
 //-------------------------------------------------------
 void Terrain::setDrawCurrentArrows (bool b) {
+    waitForRender();
     if (drawer->showCurrentArrows != b) {
         drawer->showCurrentArrows = b;
         Util::setSetting("showCurrentArrows", b);
@@ -429,6 +835,7 @@ void Terrain::setDrawCurrentArrows (bool b) {
 }
 //-------------------------------------------------------
 void Terrain::setDrawWindArrows (bool b) {
+    waitForRender();
     if (drawer->showWindArrows != b) {
         drawer->showWindArrows = b;
         Util::setSetting("showWindArrows", b);
@@ -438,6 +845,7 @@ void Terrain::setDrawWindArrows (bool b) {
 }
 //-------------------------------------------------------
 void Terrain::setBarbules (bool b) {
+    waitForRender();
     if (drawer->showBarbules != b) {
         drawer->showBarbules = b;
         Util::setSetting("showBarbules", b);
@@ -447,6 +855,7 @@ void Terrain::setBarbules (bool b) {
 }
 //-------------------------------------------------------
 void Terrain::setThinArrows (bool b) {
+    waitForRender();
 	bool actual = Util::getSetting("thinWindArrows", false).toBool();
     if (actual != b) {
         Util::setSetting("thinWindArrows", b);
@@ -459,6 +868,7 @@ void Terrain::setThinArrows (bool b) {
 }
 //-------------------------------------------------------
 void Terrain::setGribGrid (bool b) {
+    waitForRender();
     if (drawer->showGribGrid != b) {
         drawer->showGribGrid = b;
         Util::setSetting("showGribGrid", b);
@@ -468,6 +878,7 @@ void Terrain::setGribGrid (bool b) {
 }
 //-------------------------------------------------------
 void Terrain::setPressureMinMax (bool b) {
+    waitForRender();
     if (drawer->showPressureMinMax != b) {
         drawer->showPressureMinMax = b;
         Util::setSetting("showPressureMinMax", b);
@@ -478,6 +889,7 @@ void Terrain::setPressureMinMax (bool b) {
 
 //-------------------------------------------------------
 void Terrain::setDrawIsobars (bool b) {
+    waitForRender();
     if (drawer->showIsobars != b) {
         drawer->showIsobars = b;
         Util::setSetting("showIsobars", b);
@@ -488,6 +900,7 @@ void Terrain::setDrawIsobars (bool b) {
 //-------------------------------------------------------
 void Terrain::setIsobarsStep (double step)
 {
+    waitForRender();
     if (drawer->isobarsStep != step) {
         Util::setSetting("isobarsStep", step);
         drawer->isobarsStep = step;
@@ -497,6 +910,7 @@ void Terrain::setIsobarsStep (double step)
 }
 //-------------------------------------------------------
 void Terrain::setDrawIsobarsLabels (bool b) {
+    waitForRender();
     if (drawer->showIsobarsLabels != b) {
         drawer->showIsobarsLabels = b;
         Util::setSetting("showIsobarsLabels", b);
@@ -506,6 +920,7 @@ void Terrain::setDrawIsobarsLabels (bool b) {
 }
 //=============================================================
 void Terrain::setDrawIsotherms0 (bool b) {
+    waitForRender();
     if (drawer->showIsotherms0 != b) {
         drawer->showIsotherms0 = b;
         Util::setSetting("showIsotherms0", b);
@@ -516,6 +931,7 @@ void Terrain::setDrawIsotherms0 (bool b) {
 //-------------------------------------------------------
 void Terrain::setIsotherms0Step (double step)
 {
+    waitForRender();
     if (drawer->isotherms0Step != step) {
         Util::setSetting("isotherms0Step", step);
         drawer->isotherms0Step = step;
@@ -525,6 +941,7 @@ void Terrain::setIsotherms0Step (double step)
 }
 //-------------------------------------------------------
 void Terrain::setDrawIsotherms0Labels (bool b) {
+    waitForRender();
     if (drawer->showIsotherms0Labels != b) {
         drawer->showIsotherms0Labels = b;
         Util::setSetting("showIsotherms0Labels", b);
@@ -535,6 +952,7 @@ void Terrain::setDrawIsotherms0Labels (bool b) {
 //=================================================================
 void Terrain::setIsotherms_Altitude (Altitude alt)
 {
+    waitForRender();
     if (drawer->isothermsAltitude != alt) {
         drawer->isothermsAltitude = alt;
 		//DBGQS (AltitudeStr::toString (alt));
@@ -545,6 +963,7 @@ void Terrain::setIsotherms_Altitude (Altitude alt)
 }
 //-------------------------------------------------------
 void Terrain::setDrawIsotherms (bool b) {
+    waitForRender();
     if (drawer->showIsotherms != b) {
         drawer->showIsotherms = b;
         Util::setSetting("showIsotherms", b);
@@ -555,6 +974,7 @@ void Terrain::setDrawIsotherms (bool b) {
 //-------------------------------------------------------
 void Terrain::setIsotherms_Step (double step)
 {
+    waitForRender();
     if (drawer->isotherms_Step != step) {
 		Util::setSetting("isotherms_Step", step);
 		drawer->isotherms_Step = step;
@@ -564,6 +984,7 @@ void Terrain::setIsotherms_Step (double step)
 }
 //-------------------------------------------------------
 void Terrain::setDrawIsotherms_Labels (bool b) {
+    waitForRender();
     if (drawer->showIsotherms_Labels != b) {
         drawer->showIsotherms_Labels = b;
         Util::setSetting("showIsotherms_Labels", b);
@@ -574,6 +995,7 @@ void Terrain::setDrawIsotherms_Labels (bool b) {
 //=================================================================
 void Terrain::setLinesThetaE_Altitude (Altitude alt)
 {
+    waitForRender();
     if (drawer->linesThetaEAltitude != alt) {
         drawer->linesThetaEAltitude = alt;
 		DBGQS (AltitudeStr::toString (alt));
@@ -584,6 +1006,7 @@ void Terrain::setLinesThetaE_Altitude (Altitude alt)
 }
 //-------------------------------------------------------
 void Terrain::setDrawLinesThetaE (bool b) {
+    waitForRender();
     if (drawer->showLinesThetaE != b) {
         drawer->showLinesThetaE = b;
         Util::setSetting("showLinesThetaE", b);
@@ -593,6 +1016,7 @@ void Terrain::setDrawLinesThetaE (bool b) {
 }
 //-------------------------------------------------------
 void Terrain::setLinesThetaE_Step (double step) {
+    waitForRender();
     if (drawer->linesThetaE_Step != step) {
 		Util::setSetting("linesThetaE_Step", step);
 		drawer->linesThetaE_Step = step;
@@ -602,6 +1026,7 @@ void Terrain::setLinesThetaE_Step (double step) {
 }
 //-------------------------------------------------------
 void Terrain::setDrawLinesThetaE_Labels (bool b) {
+    waitForRender();
     if (drawer->showLinesThetaE_Labels != b) {
         drawer->showLinesThetaE_Labels = b;
         Util::setSetting("showLinesThetaE_Labels", b);
@@ -662,6 +1087,7 @@ bool  Terrain::getGribFileRectangle(double *x0, double *y0, double *x1, double *
 //---------------------------------------------------------
 FileDataType Terrain::loadMeteoDataFile (const QString& fileName, bool zoom)
 {
+    waitForRender();
     indicateWaitingMap();
 	currentFileType = DATATYPE_NONE;
 	bool ok = false;
@@ -777,6 +1203,7 @@ GriddedPlotter *Terrain::getGriddedPlotter ()
 //---------------------------------------------------------
 void   Terrain::closeMeteoDataFile()
 {
+    waitForRender();
     if (griddedPlot != nullptr) {
 		delete griddedPlot;
         griddedPlot = nullptr;
@@ -844,6 +1271,7 @@ void Terrain::zoomOnZone (double x0, double y0, double x1, double y1)
 //---------------------------------------------------------
 void Terrain::slotMustRedraw()
 {
+    waitForRender();
     indicateWaitingMap();
     isEarthMapValid = false;
 	mustRedraw = true;
@@ -852,6 +1280,7 @@ void Terrain::slotMustRedraw()
 //---------------------------------------------------------
 void Terrain::setCurrentDate(time_t t)
 {
+    waitForRender();
     if (griddedPlot->getCurrentDate() != t)
     {
         indicateWaitingMap();
@@ -911,29 +1340,36 @@ void  Terrain::keyReleaseEvent (QKeyEvent *e)
 //---------------------------------------------------------
 void  Terrain::wheelEvent(QWheelEvent * e)
 {
-//printf("wheelEvent\n");
-    double k = 1 + .002 * e->delta();
+    // 1.24 per notch (120 units), as before for zooming in. Not linear
+    // (1 + .002*delta): one event can carry several notches (fast wheel,
+    // Android, trackpads), and from -500 on the factor was <= 0, which
+    // reset the map to the whole earth.
+    double k = std::pow(1.24, e->angleDelta().y() / 120.0);
 	
-    if (e->delta() != 0)
-		deltaZoomWheel *= k;
-    else {
+    if (e->angleDelta().y() == 0) {
         e->ignore();
         return;
     }
-
-	// Le timer évite les multiples update() pendant les changements de taille
-    timerZoomWheel->stop();	 // pas d'update() tout de suite
-    timerZoomWheel->start(10); // update() seulement après une petite inactivité
+    // Zoomed at once, around the centre (proj->zoom keeps the centre):
+    // the last map image is shown scaled until the new one is drawn.
+    const double before = proj->getScale();
+    proj->zoom(k);
+    const double kk = proj->getScale() / before;	// scale limits
+    if (shown.valid && !mustRedraw) {
+        const double cx = width()/2, cy = height()/2;	// as map2screen
+        viewTransform *= QTransform::fromTranslate(-cx, -cy)
+                       * QTransform::fromScale(kk, kk)
+                       * QTransform::fromTranslate(cx, cy);
+        viewMoved();
+        timerZoomWheel->start(300);	// then keep the view
+    }
+    else {
+        setProjection(proj);
+    }
 }
 //---------------------------------------------------------
 void Terrain::slotTimerZoomWheel () {
-    if (deltaZoomWheel != 1) {
-		//printf("slotTimerZoomWheel\n");
-		proj->zoom(deltaZoomWheel);
-		deltaZoomWheel = 1;
-		setProjection(proj);
-		//DBGN(proj->getScale());
-    }
+    commitView();
 }
 
 
@@ -973,6 +1409,8 @@ void Terrain::mousePressEvent (QMouseEvent * e) {
 		globalY0 = e->globalY();
         lastMouseX = e->x();
         lastMouseY = e->y();
+        lastDragMs = dragClock.elapsed();
+        dragVX = dragVY = 0;
         update();
     }
 }
@@ -993,9 +1431,8 @@ void Terrain::mouseReleaseEvent (QMouseEvent * e) {
 	
     if (isDraggingMapEnCours)
     {
-		// TODO use  tiles to drag map
         isDraggingMapEnCours = false;
-		setProjection (proj);
+        commitView();	// the drawing of the last view goes on
     }
     if (isSelectionZoneEnCours)
     {
@@ -1024,13 +1461,33 @@ void Terrain::mouseMoveEvent (QMouseEvent * e)
     if (isDraggingMapEnCours)
     {
 		// TODO use  tiles to drag map
-		double x0, y0, x1, y1;
-		int mx = lastMouseX-e->x();
-		int my = lastMouseY-e->y();
-		proj->screen2map (mx, my,  &x0, &y0);
-		proj->screen2map (mx+width(), my+height(),  &x1, &y1);
-		proj->setVisibleArea (x0,y0, x1,y1);
-		setProjection (proj);
+		// Keep the map point that was under the cursor under the cursor.
+		// Pure translation at constant scale: works for every projection.
+		// (Going through setVisibleArea() re-fitted the scale and, for
+		// libproj projections, anchored the mean latitude at mid-screen,
+		// which is wrong in Mercator and made the map drift north.)
+		// Exact pixel shift (setMapPointInScreen searched for the new
+		// centre to 1e-4 deg only: 1 px wobbles when zoomed in).
+		const int dx = e->x() - lastMouseX, dy = e->y() - lastMouseY;
+		proj->translateScreen (dx, dy);
+		// drag speed, smoothed over ~50 ms
+		const qint64 now = dragClock.elapsed();
+		const double dt = qMax<qint64>(now - lastDragMs, 1);
+		const double keep = std::exp(-dt / 50.0);
+		dragVX = keep * dragVX + (1 - keep) * dx / dt;
+		dragVY = keep * dragVY + (1 - keep) * dy / dt;
+		lastDragMs = now;
+		// The last map image is shown shifted; the current view is drawn
+		// in the background meanwhile.
+		if (shown.valid && !mustRedraw) {
+			if (dx != 0 || dy != 0) {
+				viewTransform *= QTransform::fromTranslate(dx, dy);
+				viewMoved();
+			}
+		}
+		else {
+			setProjection (proj);
+		}
     }
     else if (isSelectionZoneEnCours)
     {
@@ -1101,56 +1558,116 @@ void Terrain::paintEvent(QPaintEvent *)
     QPainter pnt (this);
     QColor transp;
     int r = 100;
-    if (!isResizing || !firstDrawingIsDone)
+    lastPaintRendered = false;
+    // Changes other than drags and zooms are drawn now, without a margin
+    // (as fast as before: date, layers...); while resizing, the last image
+    // is shown until the size settles.
+    const bool resizingNow = isResizing && firstDrawingIsDone;
+    if ((mustRedraw || !shown.valid) && renderHold == 0 && !resizingNow)
     {
 		firstDrawingIsDone = true;
-        // Draw the map and the GRIB data
+        waitForRender();
         QCursor oldcursor = cursor();
         setCursor(Qt::WaitCursor);
-        
-        switch (currentFileType) {
-			case DATATYPE_GRIB :
-				drawer->draw_GSHHS_and_GriddedData 
-					(pnt, mustRedraw, isEarthMapValid, proj, griddedPlot, drawCartouche);
-				break;
-			default :
-				drawer->draw_GSHHS (pnt, mustRedraw, isEarthMapValid, proj);
-        }
-		
+        std::unique_ptr<Projection> rproj (proj->clone());
+        const bool earthValid = isEarthMapValid;
+        isEarthMapValid = true;
+        mustRedraw = false;
+        viewDirty = false;
+        viewTransform = QTransform();
+        MapImage img;
+        renderMap (rproj.get(), rproj.get(), QPoint(), earthValid, viewTransform, &img);
+        shown = img;
+        overview = MapImage();	// for other data, date, layers: drawn again
+        sinceContentChange.restart();
+        nbFullDraws ++;
+        lastFullDrawMs = shown.ms;
+        lastPaintRendered = true;
         setCursor(oldcursor);
-		isEarthMapValid = true;
-		mustRedraw = false;
 		pleaseWait = false;
-        
-        if (selX0!=selX1 && selY0!=selY1) {
-            // Draw the rectangle of the selected zone
-            pnt.setPen(selectColor);
-            transp = QColor(r,r,r, 80);
-            pnt.setBrush(transp);
-            int x0,y0, x1,y1;
-            proj->map2screen(selX0, selY0, &x0, &y0);
-            proj->map2screen(selX1, selY1, &x1, &y1);
-            pnt.drawRect(x0, y0, x1-x0, y1-y0);
-            
-            if (showOrthodromie)
-            {
-                QPen penLine(Qt::white);
-                penLine.setWidthF(1.6);
-                pnt.setPen(penLine);
-                draw_Orthodromie(pnt);
+        timerMarginRender->start(250);
+    }
+    // The last image, moved and zoomed to the current view
+    if (shown.valid) {
+        QTransform t = shown.place * shown.frame.inverted() * viewTransform;
+        if (t.type() <= QTransform::TxTranslate)	// exact pixels
+            t = QTransform::fromTranslate(qRound(t.dx()), qRound(t.dy()));
+        const QRectF covered = t.mapRect(QRectF(shown.map.rect()));
+        if (!covered.contains(QRectF(rect()))) {
+            pnt.fillRect(rect(), drawer->seaColor);
+            QRectF in = covered.intersected(QRectF(rect()));
+            if (overview.valid) {
+                const QTransform to = overview.place * overview.frame.inverted()
+                                    * viewTransform;
+                pnt.setTransform(to);
+                pnt.setRenderHint(QPainter::SmoothPixmapTransform, true);
+                pnt.drawImage(0, 0, overview.map);
+                pnt.resetTransform();
+                pnt.setRenderHint(QPainter::SmoothPixmapTransform, false);
+                nbOverviewPaints ++;
+                const QRectF oin = to.mapRect(QRectF(overview.map.rect()))
+                                     .intersected(QRectF(rect()));
+                if (oin.width() * oin.height() > in.width() * in.height())
+                    in = oin;
+            }
+            // what is left with the plain colour
+            const double area = double(width()) * height();
+            const double left = area > 0 ? 1.0 - in.width() * in.height() / area : 0;
+            if (left > 0.001) {
+                plainShown = true;
+                nbUncoveredPaints ++;
+                uncoveredMax = qMax(uncoveredMax, left);
             }
         }
+        pnt.setTransform(t);
+        // zoomed: without its lines and labels, which would be scaled too
+        const bool scaled = t.type() > QTransform::TxTranslate;
+        if (scaled)
+            pnt.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        if (scaled && !shown.plain.isNull()) {
+            pnt.drawImage(0, 0, shown.plain);
+            pnt.setRenderHint(QPainter::Antialiasing, true);
+            shown.lines.draw(pnt, devicePixelRatioF());
+            if (drawer->showLonLatGrid) {
+                // for the current view, over all of it (a few lines)
+                pnt.resetTransform();
+                LonLatGrid grid;
+                grid.drawLonLatGrid(pnt, proj);
+                pnt.setTransform(t);
+            }
+            shown.labels.draw(pnt, t, rect());
+            pnt.setRenderHint(QPainter::Antialiasing, false);
+            pnt.setRenderHint(QPainter::Antialiasing, false);
+        }
+        else
+            pnt.drawImage(0, 0, shown.map);
+        pnt.resetTransform();
+        pnt.setRenderHint(QPainter::SmoothPixmapTransform, false);
+        if (!shown.cartouche.isNull())
+            pnt.drawImage(shown.cartoucheRect.topLeft(), shown.cartouche, shown.cartoucheRect);
     }
     else {
-        switch (currentFileType) {
-			case DATATYPE_GRIB :
-				drawer->draw_GSHHS_and_GriddedData 
-						(pnt, false, true, proj, griddedPlot);
-				break;
-			default :
-				drawer->draw_GSHHS (pnt, mustRedraw, isEarthMapValid, proj);
+        pnt.fillRect(rect(), drawer->seaColor);
+    }
+
+    if (selX0!=selX1 && selY0!=selY1) {
+        // Draw the rectangle of the selected zone
+        pnt.setPen(selectColor);
+        transp = QColor(r,r,r, 80);
+        pnt.setBrush(transp);
+        int x0,y0, x1,y1;
+        proj->map2screen(selX0, selY0, &x0, &y0);
+        proj->map2screen(selX1, selY1, &x1, &y1);
+        pnt.drawRect(x0, y0, x1-x0, y1-y0);
+
+        if (showOrthodromie)
+        {
+            QPen penLine(Qt::white);
+            penLine.setWidthF(1.6);
+            pnt.setPen(penLine);
+            draw_Orthodromie(pnt);
         }
-	}
+    }
     
     if (mustShowSpecialZone) {
 		if (specialZoneX0!=specialZoneX1 && specialZoneY0!=specialZoneY1) {
@@ -1198,6 +1715,7 @@ time_t Terrain::getCurrentDate()
 //------------------------------------------------------------------------
 QPixmap * Terrain::createPixmap (time_t date, int width, int height)
 {
+    waitForRender();	// same drawer data, coastlines and plotter
 	Projection *scaledproj = proj->clone(); 
 	MapDrawer  *scaleddrawer = new MapDrawer (*drawer);
     QPixmap *pixmap = nullptr;
@@ -1251,6 +1769,7 @@ void Terrain::slot_Zoom_Out()
 //---------------------------------------------------------
 void Terrain::slot_Zoom_Sel()
 {
+    waitForRender();
     double x0, y0, x1, y1;
     if (getSelectedRectangle(&x0,&y0, &x1,&y1))
     {
@@ -1318,6 +1837,7 @@ void Terrain::setShowPOIs(bool show)
 //-------------------------------------------------------
 void Terrain::setGeopotentialData (const DataCode &dtc)
 {
+    waitForRender();
 //	griddedPlot->getReader()->hasData (dtc);
     if (drawer->getGeopotentialData() != dtc) {
 		Util::setSetting ("geopotentialLinesData", DataCodeStr::serialize(dtc));
@@ -1329,6 +1849,7 @@ void Terrain::setGeopotentialData (const DataCode &dtc)
 //-------------------------------------------------------
 void Terrain::setDrawGeopotential (bool b)
 {
+    waitForRender();
     if (drawer->showGeopotential != b) {
 		drawer->showGeopotential = b;
 		Util::setSetting ("drawGeopotentialLines", b);
@@ -1339,6 +1860,7 @@ void Terrain::setDrawGeopotential (bool b)
 //-------------------------------------------------------
 void Terrain::setDrawGeopotentialLabels (bool b)
 {
+    waitForRender();
     if (drawer->showGeopotentialLabels != b) {
 		drawer->showGeopotentialLabels = b;
 		Util::setSetting ("drawGeopotentialLinesLabels", b);
@@ -1349,6 +1871,7 @@ void Terrain::setDrawGeopotentialLabels (bool b)
 //-------------------------------------------------------
 void Terrain::setGeopotentialStep (int step)
 {
+    waitForRender();
     if (drawer->geopotentialStep != step)  {
 		drawer->geopotentialStep = step;
 		Util::setSetting ("drawGeopotentialLinesStep", step);

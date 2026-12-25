@@ -19,11 +19,16 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #ifndef TERRAIN_H
 #define TERRAIN_H
 #include <memory>
+#include <thread>
 
 #include <QWidget>
 #include <QToolBar>
 #include <QBitmap>
 #include <QTimer>
+#include <QElapsedTimer>
+#include <QImage>
+#include <QTransform>
+#include "MapLines.h"
 #include <QPen>
 
 #include "GshhsReader.h"
@@ -43,6 +48,7 @@ class Terrain : public QWidget
 
 public:
     Terrain (QWidget *parent, Projection *proj, std::shared_ptr<GshhsReader> gshhsReader);
+    ~Terrain ();
 
 	void    setCurrentDate (time_t t);
 	time_t  getCurrentDate ();
@@ -57,6 +63,31 @@ public:
 
 	//--------------------------------------------------------
 	GriddedPlotter  *getGriddedPlotter ();
+	// A map image drawn for an earlier view is shown moved/zoomed, a
+	// newer one is being drawn
+	bool  isPreviewing () const;
+	int   fullDrawCount () const { return nbFullDraws; }	// full map redraws so far
+	double lastDrawMs () const { return lastFullDrawMs; }	// time of the last one
+	// paints that had to fill part of the view with the sea colour (the
+	// image did not reach that far yet), and the largest part filled
+	int   uncoveredPaintCount () const { return nbUncoveredPaints; }
+	double uncoveredMaxFraction () const { return uncoveredMax; }
+	void  resetUncovered () { nbUncoveredPaints = 0; uncoveredMax = 0;
+	                          nbOverviewPaints = 0; }
+	// paints where the overview filled what the map image did not reach
+	int   overviewPaintCount () const { return nbOverviewPaints; }
+	int   overviewDrawCount () const { return nbOverviewDraws; }
+	bool  hasOverview () const { return overview.valid; }
+	double overviewDrawMs () const { return overview.ms; }
+	bool  overviewUpToDate () const { return overview.valid && !overviewDue(); }
+	bool  isFullRedrawDue () const { return false; }	// redraws are not waited for
+	// Background map drawing: wait for the one running; wait until the map
+	// shown is the one for the current view; none while held (animation
+	// frames drawn with the same data and coastlines)
+	void  waitForRender ();
+	void  finishRendering ();
+	void  holdRendering (bool hold);
+	int   getMapQuality () const { return quality; }	// user's coastline detail level
 	//--------------------------------------------------------
 	
     void  indicateWaitingMap();    // Affiche un message d'attente
@@ -178,6 +209,75 @@ private:
 
     QTimer      *timerResize;
     QTimer      *timerZoomWheel;
+
+    // The map is drawn into an image (wider than the widget by a margin on
+    // each side), in a background thread while dragging or wheel-zooming.
+    // The widget only shows the last finished image, moved/zoomed to the
+    // current view: moves stay as fast as the screen, the drawing follows
+    // as fast as it can, and the margin fills the edges meanwhile.
+    // Other changes (data, date, layers, projection, size) are drawn at
+    // once in the interface thread, as before.
+    struct MapImage {
+        QImage     map;          // margin + view + margin
+        QImage     plain;        // the same without lines and labels (zooming)
+        MapLines   lines;        // its lines, drawn over plain (zooming)
+        MapLabels  labels;       // its city names, drawn over them (zooming)
+        QPoint     margin;       // left and top margins (the view's place)
+        QTransform place;        // image -> view (as it was at frame)
+        bool       isOverview = false;
+        QImage     cartouche;    // view size, transparent around the cartouche
+        QRect      cartoucheRect;
+        QTransform frame;        // viewTransform when drawing started
+        double     ms = 0;
+        bool       valid = false;
+    };
+    MapImage    shown;          // in the widget
+    // Behind it, where it does not reach: 3x3 views at a third of the
+    // resolution, drawn when the map is left alone (sea, land, colour map,
+    // coastlines). Fast drags and zooming out show it at the edges
+    // instead of a plain colour, until the map image follows.
+    MapImage    overview;
+    QElapsedTimer sinceContentChange;
+    QTimer      *timerOverview;
+    bool        lastRenderOverview;
+    bool        plainShown;     // a paint showed the plain colour (no image there)
+    int         nbOverviewDraws;
+    int         nbOverviewPaints;
+    bool        overviewDue () const;
+    void        startOverviewRender ();
+    void        renderOverview (Projection *oproj, Projection *detail,
+                                QTransform place, const QTransform &frame,
+                                MapImage *out);
+    MapImage    rendered;       // being drawn by renderThread
+    // Reference frame -> screen; follows the drags and zooms since then.
+    // An image drawn at frame F is shown with inverse(F) * viewTransform.
+    QTransform  viewTransform;
+    bool        viewDirty;      // moved since the last drawing started
+    std::thread renderThread;
+    bool        renderRunning;
+    quint64     renderGen;      // number of the drawing started last
+    int         renderHold;
+    bool        lastPaintRendered;
+    double      earthKey[5];    // view of drawer->imgEarth (render thread)
+    QTimer      *timerMarginRender;
+    int         renderMargin () const;
+    QPoint      dragAhead () const;
+    void        renderMap (Projection *rproj, Projection *vproj,
+                           QPoint margin, bool earthValid,
+                           const QTransform &frame, MapImage *out);
+    void        startRender ();
+    void        adoptRender ();
+    void        viewMoved ();
+    void        commitView ();
+    void        movePOIs ();
+    double      lastFullDrawMs;
+    int         nbFullDraws;
+    int         nbUncoveredPaints;
+    double      uncoveredMax;
+    // drag speed (px/ms, smoothed), to draw ahead of the drag
+    QElapsedTimer dragClock;
+    qint64      lastDragMs;
+    double      dragVX, dragVY;
     QCursor		myCrossCursor;
     QCursor     enterCursor;
 

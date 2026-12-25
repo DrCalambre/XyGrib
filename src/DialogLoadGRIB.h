@@ -19,6 +19,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #ifndef DIALOGLOAD_GRIB_H
 #define DIALOGLOAD_GRIB_H
 
+#include <QElapsedTimer>
 #include <QDialog>
 #include <QFrame>
 #include <QGridLayout>
@@ -42,6 +43,9 @@ class DialogLoadGRIB : public DialogBoxBase
         ~DialogLoadGRIB ();
         
         void setZone (double x0, double y0, double x1, double y1);
+        // Area requested for fileName, if it is the last download
+        static bool getDownloadedArea (const QString& fileName,
+                                       double *x0, double *y0, double *x1, double *y1);
 		
 		static QString getFile (QNetworkAccessManager *manager, QWidget *parent,
 						double x0, double y0, double x1, double y1);
@@ -71,7 +75,7 @@ class DialogLoadGRIB : public DialogBoxBase
 		QString  savedFileName;
 		
         bool     loadInProgress;
-        QTime    timeLoad;
+        QElapsedTimer    timeLoad;
         QCursor  oldcursor;
         
         QDoubleSpinBox *sbNorth;
@@ -121,6 +125,8 @@ class DialogLoadGRIB : public DialogBoxBase
 //        QCheckBox *chkWaveMax;
         QCheckBox *chkWaveSwell;
         QCheckBox *chkWaveWind;
+        QCheckBox *chkWaveTotal;
+        QCheckBox *chkWaveModelWind;
         
         QPushButton *btOK;
         QPushButton *btCancel;
@@ -135,6 +141,7 @@ class DialogLoadGRIB : public DialogBoxBase
         QString atmosphericModel;
         QString waveModel;
         double   xmin,ymin,xmax,ymax,resolution;
+        double   mfwamEstimateMB = 0;   // MFWAM download size, for the confirmation
         int     interval,days;
         QString cycle;
         
@@ -148,6 +155,7 @@ class DialogLoadGRIB : public DialogBoxBase
         void    updateParameters();
 		void    saveParametersSettings ();
         void    setWaveSelectors();
+        void setComboSelectors ();
 
         void    addSeparator (QLayout *layout, char orientation);	// 'H' or 'V'
         QFrame *newSeparator (char orientation);	// 'H' or 'V'

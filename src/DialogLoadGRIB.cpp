@@ -16,6 +16,8 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <http://www.gnu.org/licenses/>.
 ***********************************************************************/
 
+#include <QListView>
+#include <QStandardItemModel>
 #include <cmath>
 #include <cassert>
 
@@ -26,9 +28,28 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "DialogServerStatus.h"
 #include "DialogProxy.h"
 #include "Util.h"
+#include "DwdWaveProvider.h"
+#include "DwdIconProvider.h"
+#include "DwdComboProvider.h"
+#include "EcmwfProvider.h"
+#include "MfwamProvider.h"
 
 DialogLoadGRIB *globalDial;
 
+//-------------------------------------------------------------------------------
+// Last saved download and the area it was requested for
+static QString lastFile;
+static double  lastX0, lastY0, lastX1, lastY1;
+
+bool DialogLoadGRIB::getDownloadedArea (const QString& fileName,
+                        double *x0, double *y0, double *x1, double *y1)
+{
+    if (lastFile.isEmpty() || fileName != lastFile)
+        return false;
+    *x0 = lastX0;   *y0 = lastY0;
+    *x1 = lastX1;   *y1 = lastY1;
+    return true;
+}
 //-------------------------------------------------------------------------------
 QString DialogLoadGRIB::getFile (QNetworkAccessManager *netManager, QWidget *parent,
 						double x0, double y0, double x1, double y1)
@@ -148,6 +169,8 @@ DialogLoadGRIB::DialogLoadGRIB (QNetworkAccessManager *netManager, QWidget *pare
     connect(chkWaveSig, SIGNAL(stateChanged(int)),this, SLOT(slotParameterUpdated()));
     connect(chkWaveSwell, SIGNAL(stateChanged(int)),this, SLOT(slotParameterUpdated()));
     connect(chkWaveWind, SIGNAL(stateChanged(int)),this, SLOT(slotParameterUpdated()));
+    connect(chkWaveTotal, SIGNAL(stateChanged(int)),this, SLOT(slotParameterUpdated()));
+    connect(chkWaveModelWind, SIGNAL(stateChanged(int)),this, SLOT(slotParameterUpdated()));
 }
 //-------------------------------------------------------------------------------
 void DialogLoadGRIB::slotAltitude_All ()
@@ -163,11 +186,20 @@ void DialogLoadGRIB::slotAltitude_All ()
 	chkAltitude925->setChecked (check);
 }
 //-------------------------------------------------------------------------------
+// Direct DWD ICON / ICON-EU download (DwdIconProvider): the Skew-T data and
+// the altitude levels are sets of fields that can be combined; with the
+// legacy proxy server they exclude each other.
+static bool skewTCombinable(const QString &model)
+{
+    return (model == "ICON" || model == "ICON-EU")
+           && !Util::getSetting("useLegacyProxyServer", false).toBool();
+}
+
 void DialogLoadGRIB::slotAltSelections()
 // individual altitude selection boxes need to be mutually exclusive
-// with skewt selection box
+// with skewt selection box (except for direct DWD ICON downloads)
 {
-     if ( chkAltitude200->isChecked()
+     if (!skewTCombinable(cbModel->currentText()) && ( chkAltitude200->isChecked()
           || chkAltitude300->isChecked()
           || chkAltitude400->isChecked()
           || chkAltitude500->isChecked()
@@ -175,7 +207,7 @@ void DialogLoadGRIB::slotAltSelections()
           || chkAltitude700->isChecked()
           || chkAltitude850->isChecked()
           || chkAltitude925->isChecked()
-             )
+             ))
     {
         chkAltitude_SkewT->setChecked(false);
     }
@@ -184,9 +216,9 @@ void DialogLoadGRIB::slotAltSelections()
 }
 void DialogLoadGRIB::slotAltSkew()
 // individual altitude selection boxes need to be mutually exclusive
-// with skewt selection box
+// with skewt selection box (except for direct DWD ICON downloads)
 {
-    if (chkAltitude_SkewT->isChecked())
+    if (chkAltitude_SkewT->isChecked() && !skewTCombinable(cbModel->currentText()))
     {
         chkAltitude200->setChecked(false);
         chkAltitude300->setChecked(false);
@@ -244,6 +276,9 @@ void DialogLoadGRIB::slotGribDataReceived (QByteArray *content, QString fileName
             btCancel->setText(tr("Cancel"));
             btOK->setEnabled(true);
 			savedFileName = fileName;
+			lastFile = fileName;
+			lastX0 = xmin;   lastY0 = ymin;
+			lastX1 = xmax;   lastY1 = ymax;
             accept();
         }
         else {
@@ -286,9 +321,10 @@ void DialogLoadGRIB::slotGribStartLoadData()
 //----------------------------------------------------
 void DialogLoadGRIB::slotGribReadProgress(int step, int done, int total)
 {
-    if (step == 1 && total == 100) {
-        // Percentage progress (NoaaGfsProvider): done is 0..100
-        progressBar->setRange(0,100);
+    if (step == 1 && total > 0) {
+        // Progress as done / total: a percentage (NoaaGfsProvider, DWD waves:
+        // total 100) or files / steps done (DWD ICON, ECMWF, Meteo-France)
+        progressBar->setRange(0,total);
         progressBar->setValue(done);
     }
     else if (step < 2) {
@@ -360,6 +396,8 @@ void DialogLoadGRIB::saveParametersSettings ()
     h.insert("downoadWaveSig",  chkWaveSig->isChecked());
     h.insert("downloadWaveSwell",  chkWaveSwell->isChecked());
     h.insert("downloadWaveWind",  chkWaveWind->isChecked());
+    h.insert("downloadWaveTotal",  chkWaveTotal->isChecked());
+    h.insert("downloadWaveModelWind",  chkWaveModelWind->isChecked());
     Util::setSettings(h);
 }
 //-------------------------------------------------------------------------------
@@ -393,9 +431,8 @@ void DialogLoadGRIB::updateParameters ()
     days       = cbDays->currentText().toInt();
     cycle      = cbRunCycle->currentData().toString();
 
-    if (xmin > xmax) {
-        tmp = xmin;   xmin = xmax;   xmax = tmp;
-    }
+    if (xmax < xmin)    // the area crosses 180 degrees
+        xmax += 360;
     if (ymin > ymax) {    // inverted Y scale (90 = north) ???
         tmp = ymin;   ymin = ymax;   ymax = tmp;
     }
@@ -563,6 +600,38 @@ void DialogLoadGRIB::slotAtmModelSettings()
         chkAltitude600->setEnabled(false); chkAltitude600->setChecked(false);
         chkAltitude925->setEnabled(false); chkAltitude925->setChecked(false);
 
+        // Straight from DWD (DwdIconProvider): native grid interpolated onto
+        // 0.125 deg, hourly up to +78 h then 3-hourly up to +180 h, runs
+        // every 6 hours, all pressure levels, CIN.
+        if (!Util::getSetting("useLegacyProxyServer", false).toBool())
+        {
+            cbResolution->clear();
+            cbResolution->addItem("0.125");
+            cbDays->clear();
+            cbDays->addItems(QStringList()<< "1"<<"2"<<"3"<<"4"<<"5"<<"6"<<"7");
+            ind = Util::getSetting("downloadIndNbDays", 6).toInt();
+            ind = Util::inRange(ind, 0, cbDays->count()-1);
+            cbDays->setCurrentIndex(ind);
+            cbInterval->clear();
+            cbInterval->addItems(QStringList()<<"1"<<"3"<<"6"<<"12");
+            ind = Util::getSetting("downloadIndInterval", 0).toInt();
+            if (ind == 24) ind = 1;
+            ind = Util::inRange(ind, 0, cbInterval->count()-1);
+            cbInterval->setCurrentIndex(ind);
+            ind = 0;
+            cbRunCycle->clear();
+            cbRunCycle->insertItem (ind++, tr("Last"), "last");
+            cbRunCycle->insertItem (ind++, tr("0 hr"), "00");
+            cbRunCycle->insertItem (ind++, tr("6 hr"), "06");
+            cbRunCycle->insertItem (ind++, tr("12 hr"), "12");
+            cbRunCycle->insertItem (ind++, tr("18 hr"), "18");
+
+            chkCINsfc->setEnabled(true);
+            chkAltitude200->setEnabled(true);
+            chkAltitude400->setEnabled(true);
+            chkAltitude600->setEnabled(true);
+            chkAltitude925->setEnabled(true);
+        }
     }
     else if (amod == "Arpege")
     {
@@ -570,7 +639,7 @@ void DialogLoadGRIB::slotAtmModelSettings()
         cbResolution->addItem("0.5");
         cbResolution->setEnabled(false);
         cbDays->clear();
-        cbDays->addItems(QStringList()<< "1"<<"2"<<"3"<<"4");
+        cbDays->addItems(QStringList()<< "1"<<"2"<<"3");
         ind = Util::getSetting("downloadIndNbDays", 3).toInt();
         ind = Util::inRange(ind, 0, cbDays->count()-1);
         cbDays->setCurrentIndex(ind);
@@ -617,6 +686,30 @@ void DialogLoadGRIB::slotAtmModelSettings()
         chkReflectivity->setEnabled(false); chkReflectivity->setChecked(false);
         chkIsotherm0->setEnabled(false); chkIsotherm0->setChecked(false);
         chkSnowDepth->setEnabled(false); chkSnowDepth->setChecked(false);
+
+        // Direct Météo-France SP1 downloads (MeteoFranceProvider): ARPEGE
+        // global is 0.25 deg and SP1 carries surface fields only (no CAPE,
+        // no pressure levels).
+        if (!Util::getSetting("useLegacyProxyServer", false).toBool())
+        {
+            cbResolution->clear();
+            cbResolution->addItem("0.25");
+            cbResolution->setEnabled(false);
+
+            chkCAPEsfc->setEnabled(false); chkCAPEsfc->setChecked(false);
+
+            chkAltitude200->setEnabled(false); chkAltitude200->setChecked(false);
+            chkAltitude300->setEnabled(false); chkAltitude300->setChecked(false);
+            chkAltitude400->setEnabled(false); chkAltitude400->setChecked(false);
+            chkAltitude500->setEnabled(false); chkAltitude500->setChecked(false);
+            chkAltitude600->setEnabled(false); chkAltitude600->setChecked(false);
+            chkAltitude700->setEnabled(false); chkAltitude700->setChecked(false);
+            chkAltitude850->setEnabled(false); chkAltitude850->setChecked(false);
+            chkAltitude925->setEnabled(false); chkAltitude925->setChecked(false);
+
+            chkAltitude_All->setEnabled(false); chkAltitude_All->setChecked(false);
+            chkAltitude_SkewT->setEnabled(false); chkAltitude_SkewT->setChecked(false);
+        }
 
     }
 
@@ -675,6 +768,52 @@ void DialogLoadGRIB::slotAtmModelSettings()
         chkIsotherm0->setEnabled(false); chkIsotherm0->setChecked(false);
         chkSnowDepth->setEnabled(false); chkSnowDepth->setChecked(false);
 
+        // Straight from ECMWF open data (EcmwfProvider): IFS at 0.25 or
+        // 0.1 deg, every 3 h to +144 h then every 6 h to +360 h, runs every
+        // 6 hours (06 and 18 UTC to +144 h), all pressure levels
+        if (!Util::getSetting("useLegacyProxyServer", false).toBool())
+        {
+            cbResolution->clear();
+            cbResolution->addItems(QStringList()<< "0.25" << "0.1");
+            cbResolution->setEnabled(true);
+            ind = Util::getSetting("downloadIndResolution", 0).toInt();
+            cbResolution->setCurrentIndex(Util::inRange(ind, 0, cbResolution->count()-1));
+            cbDays->clear();
+            cbDays->addItems(QStringList()<<"1"<<"2"<<"3"<<"4"<<"5"<<"6"<<"7"<<"8"
+                                          <<"9"<<"10"<<"11"<<"12"<<"13"<<"14"<<"15");
+            ind = Util::getSetting("downloadIndNbDays", 9).toInt();
+            cbDays->setCurrentIndex(Util::inRange(ind, 0, cbDays->count()-1));
+            cbInterval->clear();
+            cbInterval->addItems(QStringList()<<"3"<<"6"<<"12"<<"24");
+            cbInterval->setMinimumWidth (0);
+            ind = Util::getSetting("downloadIndInterval", 1).toInt();
+            cbInterval->setCurrentIndex(Util::inRange(ind, 0, cbInterval->count()-1));
+            ind = 0;
+            cbRunCycle->clear();
+            cbRunCycle->insertItem (ind++, tr("Last"), "last");
+            cbRunCycle->insertItem (ind++, tr("0 hr"), "00");
+            cbRunCycle->insertItem (ind++, tr("6 hr"), "06");
+            cbRunCycle->insertItem (ind++, tr("12 hr"), "12");
+            cbRunCycle->insertItem (ind++, tr("18 hr"), "18");
+
+            for (QCheckBox *c : { chkWind, chkGUSTsfc, chkPressure, chkTemp, chkCAPEsfc,
+                                  chkCloud, chkHumid, chkRain,
+                                  chkAltitude200, chkAltitude300, chkAltitude400, chkAltitude500,
+                                  chkAltitude600, chkAltitude700, chkAltitude850, chkAltitude925,
+                                  chkAltitude_All, chkAltitude_SkewT })
+                c->setEnabled(true);
+
+            // The legacy ECMWF branch above unchecked these boxes; give
+            // back the saved state, or it is lost every time the dialog
+            // is created.
+            chkWind->setChecked    (Util::getSetting("downloadWind", true).toBool());
+            chkGUSTsfc->setChecked (Util::getSetting("downloadGUSTsfc", true).toBool());
+            chkTemp->setChecked    (Util::getSetting("downloadTemp", true).toBool());
+            chkCAPEsfc->setChecked (Util::getSetting("downloadCAPEsfc", true).toBool());
+            chkCloud->setChecked   (Util::getSetting("downloadCloud", true).toBool());
+            chkHumid->setChecked   (Util::getSetting("downloadHumid", true).toBool());
+            chkRain->setChecked    (Util::getSetting("downloadRain", true).toBool());
+        }
     }
     else if (amod == "NAM CONUS")
     {
@@ -869,27 +1008,30 @@ void DialogLoadGRIB::slotAtmModelSettings()
 
         chkAltitude_All->setEnabled(true);
         chkAltitude_SkewT->setEnabled(true);
+        chkCINsfc->setEnabled(true);
 
         // deactivate unvalid parameters
         chkSnowCateg->setEnabled(false); chkSnowCateg->setChecked(false);
         chkFrzRainCateg->setEnabled(false); chkFrzRainCateg->setChecked(false);
-        chkIsotherm0->setEnabled(false); chkIsotherm0->setChecked(false);
-        chkCINsfc->setEnabled(false); chkCINsfc->setChecked(false);
         chkReflectivity->setEnabled(false); chkReflectivity->setChecked(false);
 
-        chkAltitude200->setEnabled(false); chkAltitude200->setChecked(false);
-        chkAltitude300->setEnabled(false); chkAltitude300->setChecked(false);
-        chkAltitude400->setEnabled(false); chkAltitude400->setChecked(false);
-        chkAltitude500->setEnabled(false); chkAltitude500->setChecked(false);
-        chkAltitude600->setEnabled(false); chkAltitude600->setChecked(false);
-        chkAltitude700->setEnabled(false); chkAltitude700->setChecked(false);
-        chkAltitude850->setEnabled(false); chkAltitude850->setChecked(false);
-        chkAltitude925->setEnabled(false); chkAltitude925->setChecked(false);
-
-        chkAltitude_All->setEnabled(false); chkAltitude_All->setChecked(false);
-        chkAltitude_SkewT->setEnabled(false); chkAltitude_SkewT->setChecked(false);
-
-
+        // Pressure levels, Skew-T, CIN and the 0 deg C isotherm come from
+        // DWD's open data (DwdIconProvider), not from the legacy proxy server
+        if (Util::getSetting("useLegacyProxyServer", false).toBool())
+        {
+            chkIsotherm0->setEnabled(false); chkIsotherm0->setChecked(false);
+            chkCINsfc->setEnabled(false); chkCINsfc->setChecked(false);
+            for (QCheckBox *c : { chkAltitude200, chkAltitude300, chkAltitude400, chkAltitude500,
+                                  chkAltitude600, chkAltitude700, chkAltitude850, chkAltitude925,
+                                  chkAltitude_All, chkAltitude_SkewT }) {
+                c->setEnabled(false);
+                c->setChecked(false);
+            }
+        }
+        else
+        {
+            chkIsotherm0->setEnabled(true);
+        }
     }
     else if (amod == "Arpege-EU")
     {
@@ -1087,6 +1229,8 @@ void DialogLoadGRIB::slotWaveModelSettings()
         chkWaveSig->setEnabled(false); chkWaveSig->setChecked(false);
         chkWaveSwell->setEnabled(false); chkWaveSwell->setChecked(false);
         chkWaveWind->setEnabled(false); chkWaveWind->setChecked(false);
+        chkWaveTotal->setEnabled(false); chkWaveTotal->setChecked(false);
+        chkWaveModelWind->setEnabled(false); chkWaveModelWind->setChecked(false);
     }
     else
     {
@@ -1108,7 +1252,8 @@ void DialogLoadGRIB::slotWaveModelSettings()
 //-------------------------------------------------------------------------------
 void DialogLoadGRIB::setWaveSelectors ()
 {
-    if (cbWvModel->currentIndex() == 0) // none
+    if (cbWvModel->currentIndex() == 0
+            || cbWvModel->currentText() == "ECMWF") // none
     	return;
 
     int ind = 0;
@@ -1141,6 +1286,17 @@ void DialogLoadGRIB::setWaveSelectors ()
         cbRunCycle->insertItem (ind++, tr("0 hr"), "00");
         cbRunCycle->insertItem (ind++, tr("12 hr"), "12");
     }
+    else if (cbWvModel->currentText() == "MFWAM")
+    {
+        // One 0.1 deg item, shown but not editable: the grid (0.025 or 0.1
+        // deg) follows the area, see slotParameterUpdated()
+        cbResolution->addItem("0.1");
+        cbDays->addItems(QStringList()<< "1"<<"2"<<"3"<<"4");
+        ind = Util::getSetting("downloadIndNbDays", 1).toInt();
+        ind = Util::inRange(ind, 0, cbDays->count()-1);
+        cbDays->setCurrentIndex(ind);
+        cbRunCycle->addItem(tr("Last"), "last");
+    }
     else if (cbWvModel->currentText() == "WW3")
     {
         cbResolution->addItem("0.25");  // NOAA GFS-Wave global 0.25 deg
@@ -1160,8 +1316,99 @@ void DialogLoadGRIB::setWaveSelectors ()
     cbInterval->setMinimumWidth (0);
 }
 //-------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------
+// ICON-EU together with GWAM or EWAM is downloaded by DwdComboProvider: both
+// models only share the 00 and 12 UTC cycles, GWAM is 3-hourly and EWAM ends
+// at +78 h. With ICON-EU alone, the usual ICON-EU choices are restored.
+// The lists are rebuilt only when they change, keeping the current choice.
+void DialogLoadGRIB::setComboSelectors ()
+{
+    if (cbModel->currentText() != "ICON-EU")
+        return;
+    QString wv = cbWvModel->currentText();
+    bool combo = !Util::getSetting("useLegacyProxyServer", false).toBool()
+                 && DwdComboProvider::handles("ICON-EU", wv);
+
+    QStringList cycles = combo ? QStringList{"last", "00", "12"}
+                               : QStringList{"last", "00", "06", "12", "18"};
+    QStringList current;
+    for (int i = 0; i < cbRunCycle->count(); i++)
+        current << cbRunCycle->itemData(i).toString();
+    if (current != cycles) {
+        QString sel = cbRunCycle->currentData().toString();
+        cbRunCycle->clear();
+        for (const QString &c : cycles) {
+            QString label = tr("Last");
+            if (c == "00") label = tr("0 hr");
+            if (c == "06") label = tr("6 hr");
+            if (c == "12") label = tr("12 hr");
+            if (c == "18") label = tr("18 hr");
+            cbRunCycle->addItem(label, c);
+        }
+        int i = cbRunCycle->findData(sel);
+        cbRunCycle->setCurrentIndex(i >= 0 ? i : 0);
+    }
+
+    auto setItems = [](QComboBox *cb, const QStringList &items, bool fallbackLast) {
+        QStringList cur;
+        for (int i = 0; i < cb->count(); i++)
+            cur << cb->itemText(i);
+        if (cur == items)
+            return;
+        QString sel = cb->currentText();
+        cb->clear();
+        cb->addItems(items);
+        int i = cb->findText(sel);
+        cb->setCurrentIndex(i >= 0 ? i : (fallbackLast ? cb->count() - 1 : 0));
+    };
+    setItems(cbInterval, (combo && wv == "GWAM") ? QStringList{"3", "6", "12"}
+                                                 : QStringList{"1", "3", "6", "12"}, false);
+    setItems(cbDays, (combo && wv == "EWAM") ? QStringList{"1", "2", "3", "4"}
+                                             : QStringList{"1", "2", "3", "4", "5"}, true);
+}
+//-------------------------------------------------------------------------------
 void DialogLoadGRIB::slotParameterUpdated ()
 {
+    // adapt the selectors to ICON-EU + GWAM/EWAM if needed
+    setComboSelectors();
+    // Each wave model is offered only where it can be downloaded: ECMWF waves
+    // come with the direct ECMWF atmosphere and are its only wave model;
+    // Meteo-France (Arpege, Arome) direct downloads carry no wave data
+    const bool direct = !Util::getSetting("useLegacyProxyServer", false).toBool();
+    const QString atm = cbModel->currentText();
+    const bool ecmwfAtm = direct && atm == "ECMWF";
+    const bool noWaves = direct && (atm.startsWith("Arpege") || atm.startsWith("Arome"));
+    // Also hidden, since the theme does not grey out disabled entries
+    auto *items = qobject_cast<QStandardItemModel *>(cbWvModel->model());
+    auto *view = qobject_cast<QListView *>(cbWvModel->view());
+    for (int i = 1; i < cbWvModel->count(); i++) {
+        // MFWAM (Meteo-France) is wave-only: offered without an atmosphere model
+        const QString wvName = cbWvModel->itemText(i);
+        const bool offered = (wvName == "MFWAM")
+                ? (direct && cbModel->currentIndex() == 0)
+                : ((wvName == "ECMWF") == ecmwfAtm);
+        if (items) items->item(i)->setEnabled(offered);
+        if (view) view->setRowHidden(i, !offered);
+    }
+    if (cbWvModel->currentIndex() != 0
+            && (noWaves || (cbWvModel->currentText() == "ECMWF") != ecmwfAtm
+                || (cbWvModel->currentText() == "MFWAM"
+                    && !(direct && cbModel->currentIndex() == 0)))) {
+        cbWvModel->setCurrentIndex(0);
+        for (auto *chk : {chkWaveSig, chkWaveSwell, chkWaveWind,
+                          chkWaveTotal, chkWaveModelWind}) {
+            chk->setChecked(false);
+            chk->setEnabled(false);
+        }
+    }
+    // ECMWF open data has no swell or wind wave partitions
+    if (cbWvModel->currentText() == "ECMWF") {
+        for (auto *chk : {chkWaveSwell, chkWaveWind, chkWaveModelWind}) {
+            chk->setChecked(false);
+            chk->setEnabled(false);
+        }
+    }
+    cbWvModel->setEnabled(!noWaves);
     // propage the change
     updateParameters();
 
@@ -1261,6 +1508,10 @@ void DialogLoadGRIB::slotParameterUpdated ()
     {
         if (atmosphericModel == "GFS") nbskewt = 70;
         if (atmosphericModel == "ICON") nbskewt = 26;
+        // straight from DWD: T, RH, U, V per level + 5 surface fields
+        if (atmosphericModel == "ICON-EU" || (atmosphericModel == "ICON"
+                && !Util::getSetting("useLegacyProxyServer", false).toBool()))
+            nbskewt = DwdIconProvider::skewTLevels(atmosphericModel == "ICON").size() * 4 + 5;
         if (atmosphericModel == "Arpege") nbskewt = 66;
         estimate += nbrec*nbskewt*(head+(nbits*npts)/8+2 );
     }
@@ -1285,7 +1536,7 @@ void DialogLoadGRIB::slotParameterUpdated ()
     {
         npts = (int) (  ceil(fabs(xmax-xmin)/0.05)
                                * ceil(fabs(ymax-ymin)/0.1) );
-        nbrec = (int) fmin(4,days)*24/interval +1;
+        nbrec = (int) fmin(3,days)*24/interval +1;
     }
 
 
@@ -1317,14 +1568,198 @@ void DialogLoadGRIB::slotParameterUpdated ()
 
     }
 
-    int wavEstimate = estimate - atmEstimate;
-    // reduce wave estimate due to land overlapping by average of 40%
-    wavEstimate = wavEstimate * 0.6;
-    // now adjusted estimate is
-    estimate = atmEstimate + wavEstimate;
+    // DWD wave-only requests are downloaded as whole files, so the size comes
+    // from measured file sizes and the land/packing reductions do not apply.
+    bool noProxy = !Util::getSetting("useLegacyProxyServer", false).toBool();
+    bool dwdDirect = noProxy && DwdWaveProvider::handles(atmosphericModel, waveModel);
+    // ICON-EU + GWAM/EWAM in a single file (DwdComboProvider), used when at
+    // least one wave parameter is selected.
+    bool comboModels = noProxy && DwdComboProvider::handles(atmosphericModel, waveModel);
+    // Total waves (mwd + tm10): DWD Open Data, ECMWF and Meteo-France MFWAM.
+    chkWaveTotal->setEnabled(dwdDirect || comboModels || waveModel == "ECMWF"
+                             || waveModel == "MFWAM");
+    // Wind from the wave model (dd_10m + sp_10m): wave-only DWD and MFWAM downloads.
+    chkWaveModelWind->setEnabled(dwdDirect || waveModel == "MFWAM");
+    bool dwdCombo = comboModels
+                    && (chkWaveSig->isChecked() || chkWaveSwell->isChecked()
+                        || chkWaveWind->isChecked() || chkWaveTotal->isChecked());
+    // ICON-EU alone or ICON, straight from DWD (DwdIconProvider)
+    bool iconGlobal = atmosphericModel == "ICON";
+    bool iconDirect = noProxy && (atmosphericModel == "ICON-EU" || iconGlobal) && !dwdCombo;
+    // ECMWF IFS open data, straight from ECMWF (EcmwfProvider)
+    bool ecmwfDirect = noProxy && atmosphericModel == "ECMWF";
+    // Météo-France open data SP1 packages (MeteoFranceProvider)
+    bool mfDirect = noProxy && (atmosphericModel.startsWith("Arpege") || atmosphericModel.startsWith("Arome"));
+    // Meteo-France MFWAM waves (MfwamProvider): wave-only, straight from Meteo-France
+    bool mfwamDirect = noProxy && MfwamProvider::handles(atmosphericModel, waveModel);
+    QString mfwamGrid;
+    double ecmwfDownloadMB = 0;
+    if (dwdDirect)
+    {
+        // The files are cropped to the area on the client: the whole-file
+        // sizes are scaled by the share of the model grid that it covers
+        qint64 bytes = DwdWaveProvider::estimateBytes(waveModel,
+                            chkWaveSig->isChecked(), chkWaveSwell->isChecked(),
+                            chkWaveWind->isChecked(), chkWaveTotal->isChecked(),
+                            chkWaveModelWind->isChecked(), days, interval);
+        bytes = qint64(bytes * DwdWaveProvider::areaShare(waveModel, xmin, xmax, ymin, ymax));
+        estimate = (int) qMin<qint64>(bytes, 2000000000LL);
+    }
+    else if (dwdCombo)
+    {
+        // Both models are cropped to the area on the client (ICON-EU is
+        // regridded to it): the whole-domain sizes are scaled by the share of
+        // each grid that the area covers, for the forecast steps common to
+        // the two of them.
+        qint64 steps = DwdComboProvider::commonHours(waveModel, days, interval).size();
+        // ICON-EU fields beyond the surface set: CAPE, CIN, pressure levels
+        int extraFields = (CAPEsfc ? 1 : 0) + (CINsfc ? 1 : 0) + (isotherm0 ? 1 : 0)
+                          + nbalt * (nbskewt > 0 ? 1 : 5) + nbskewt;
+        // ICON-EU domain: 1377x657 nodes at 0.0625 deg (86 x 41 deg)
+        double iconNx = qMin(double(int(qMin(fabs(xmax - xmin), 86.0) / 0.0625) + 4), 1377.0);
+        double iconNy = qMin(double(int(qMin(fabs(ymax - ymin), 41.0) / 0.0625) + 4), 657.0);
+        double iconShare = iconNx * iconNy / (1377.0 * 657.0);
+        qint64 perStep = qint64(DwdIconProvider::bytesPerStep(pressure, wind, temp, humid,
+                                                              rain, cloud, GUSTsfc, snowDepth,
+                                                              extraFields) * iconShare)
+                       + qint64(DwdWaveProvider::bytesPerStep(waveModel,
+                            chkWaveSig->isChecked(), chkWaveSwell->isChecked(),
+                            chkWaveWind->isChecked(), chkWaveTotal->isChecked(), false)
+                            * DwdWaveProvider::areaShare(waveModel, xmin, xmax, ymin, ymax));
+        estimate = (int) qMin<qint64>(steps * perStep, 2000000000LL);
+    }
+    else if (iconDirect)
+    {
+        // Every field is regridded to 0.0625 deg (ICON-EU) or 0.125 deg (ICON)
+        // over the area (plus one node each side) at 16 bits per point; no
+        // land or packing reduction.
+        double d = iconGlobal ? 0.125 : 0.0625;
+        double dx = qMin(fabs(xmax - xmin), iconGlobal ? 360.0 : 86.0);
+        double dy = qMin(fabs(ymax - ymin), iconGlobal ? 180.0 : 41.0);
+        qint64 nodes = qint64(ceil(dx / d) + 3) * qint64(ceil(dy / d) + 3);
+        int nFields = (pressure ? 1 : 0) + (wind ? 2 : 0) + (temp ? 1 : 0) + (humid ? 1 : 0)
+                    + (rain ? 1 : 0) + (cloud ? 1 : 0) + (GUSTsfc ? 1 : 0) + (snowDepth ? 1 : 0)
+                    + (CAPEsfc ? 1 : 0) + (CINsfc ? 1 : 0) + (isotherm0 ? 1 : 0)
+                    // with Skew-T, an altitude level adds only its
+                    // geopotential (T, RH, U, V are in the Skew-T set)
+                    + nbalt * (nbskewt > 0 ? 1 : 5) + nbskewt;
+        if (nFields == 0) nFields = 3;    // default set of the provider
+        qint64 steps = DwdIconProvider::forecastHoursFor(days, interval, iconGlobal).size();
+        qint64 bytes = steps * nFields * (nodes * 2 + 200);
+        estimate = (int) qMin<qint64>(bytes, 2000000000LL);
+    }
+    else if (ecmwfDirect)
+    {
+        // Every field is cropped to the area (plus one node each side) at
+        // the IFS resolution; ECMWF packs most fields with 12 to 16 bits
+        // (CCSDS), counted here as 16 bits per point.
+        double d = cbResolution->currentText().toDouble();
+        if (d <= 0) d = 0.25;
+        double dx = qMin(fabs(xmax - xmin), 360.0);
+        double dy = qMin(fabs(ymax - ymin), 180.0);
+        qint64 nodes = qint64(ceil(dx / d) + 3) * qint64(ceil(dy / d) + 3);
+        int nSkewT = chkAltitude_SkewT->isChecked()
+                   ? EcmwfProvider::skewTLevels().size() * 4 + 4 : 0;
+        int nFields = (pressure ? 1 : 0) + (wind ? 2 : 0) + ((temp || humid) ? 1 : 0)
+                    + (humid ? 1 : 0) + (rain ? 1 : 0) + (cloud ? 1 : 0)
+                    + (GUSTsfc ? 1 : 0) + (CAPEsfc ? 1 : 0)
+                    + nbalt * (nSkewT > 0 ? 1 : 5) + nSkewT;
+        // Waves: swh, and mwd + mwp, on the 0.25 deg wave grid
+        int nWave = 0;
+        if (waveModel == "ECMWF")
+            nWave = (chkWaveSig->isChecked() ? 1 : 0)
+                    + (chkWaveTotal->isChecked() ? 2 : 0);
+        if (nFields == 0 && nWave == 0) nFields = 3;    // default set of the provider
+        qint64 waveNodes = qint64(ceil(dx / 0.25) + 3) * qint64(ceil(dy / 0.25) + 3);
+        qint64 steps = EcmwfProvider::forecastHoursFor(days, interval).size();
+        qint64 bytes = steps * (nFields * (nodes * 2 + 200)
+                                + nWave * (waveNodes * 2 + 200));
+        estimate = (int) qMin<qint64>(bytes, 2000000000LL);
+        // ECMWF publishes global fields only: every field is downloaded
+        // whole and cropped here. About 0.7 MB per field at 0.25 deg and
+        // 4.5 MB at 0.1 deg (CCSDS, 7 to 16 bits per value by parameter).
+        ecmwfDownloadMB = steps * (nFields * (d < 0.2 ? 4.5 : 0.7) + nWave * 0.45);
+    }
+    else if (mfwamDirect)
+    {
+        // MFWAM files hold every parameter of a step: whole messages are
+        // downloaded for the selected steps and cropped here, so the size
+        // does not depend on the area; the grid (0.025 or 0.1 deg) does.
+        const bool regionalGrid = MfwamProvider::useRegional(xmin, xmax, ymin, ymax);
+        qint64 bytes = MfwamProvider::estimateBytes(xmin, xmax, ymin, ymax,
+                            chkWaveSig->isChecked(), chkWaveTotal->isChecked(),
+                            chkWaveSwell->isChecked(), chkWaveWind->isChecked(),
+                            chkWaveModelWind->isChecked(), days, interval);
+        estimate = (int) qMin<qint64>(bytes, 2000000000LL);
+        mfwamEstimateMB = bytes / 1048576.0;
+        mfwamGrid = regionalGrid ? "0.025" : "0.1";
+        if (cbResolution->count() == 1 && cbResolution->itemText(0) != mfwamGrid) {
+            QSignalBlocker blocker(cbResolution);
+            cbResolution->setItemText(0, mfwamGrid);
+        }
+    }
+    else if (mfDirect)
+    {
+        // Météo-France SP1 downloads full GRIB2 messages (cropped client-side)
+        // for the selected steps, and all hourly gust steps when interval > 1.
+        const bool isArome = atmosphericModel.startsWith("Arome");
+        const bool isArpegeEu = (atmosphericModel == "Arpege-EU");
+        const int maxHour = qMin(days * 24, isArome ? 51 : 102);
+        const int step = interval > 0 ? interval : 3;
+        const int regSteps = (step == 1)
+                ? 1 + qMin(maxHour, 48) + qMax(0, (maxHour - 48) / 3)
+                : 1 + maxHour / step;
+        const int rainSteps = qMax(0, regSteps - 1);
+        const int gustMax = (maxHour / step) * step;
+        const int gustSteps = (step == 1)
+                ? qMax(0, regSteps - 1)
+                : qMin(gustMax, 48) + qMax(0, (gustMax - 48) / 3);
 
-    // adjust for packing ~ 65%
-    estimate = estimate * 0.65;
+        const bool anySelected = pressure || wind || temp || humid || cloud || rain || GUSTsfc;
+        const bool usePressure = pressure || !anySelected;
+        const bool useWind = wind || !anySelected;
+
+        qint64 bytes = 0;
+        if (isArome) {
+            // Measured: AROME 1 day, 3 h, all surface params (86 msgs) = 76.9 MB.
+            const int nMsgs = (usePressure ? regSteps : 0)
+                            + (useWind ? 2 * regSteps : 0)
+                            + (temp ? regSteps : 0)
+                            + (humid ? regSteps : 0)
+                            + (cloud ? regSteps : 0)
+                            + (rain ? rainSteps : 0)
+                            + (GUSTsfc ? gustSteps : 0);
+            bytes = qint64(nMsgs) * 937600;
+        } else {
+            // Measured average GRIB2 message sizes in arpege/01/SP1 and arpege/025/SP1 (bytes)
+            const qint64 szPrmsl = isArpegeEu ? 214146 : 497000;
+            const qint64 szWind  = isArpegeEu ? (329837 + 325155) : (789000 + 838000);
+            const qint64 szTemp  = isArpegeEu ? 239408 : 630000;
+            const qint64 szHumid = isArpegeEu ? 349530 : 907000;
+            const qint64 szCloud = isArpegeEu ? 191295 : 567000;
+            const qint64 szRain  = isArpegeEu ? 247284 : 698000;
+            const qint64 szGust  = isArpegeEu ? 340213 : 875000;
+            if (usePressure) bytes += qint64(regSteps) * szPrmsl;
+            if (useWind)     bytes += qint64(regSteps) * szWind;
+            if (temp)        bytes += qint64(regSteps) * szTemp;
+            if (humid)       bytes += qint64(regSteps) * szHumid;
+            if (cloud)       bytes += qint64(regSteps) * szCloud;
+            if (rain)        bytes += qint64(rainSteps) * szRain;
+            if (GUSTsfc)     bytes += qint64(gustSteps) * szGust;
+        }
+        estimate = (int) qMin<qint64>(bytes, 2000000000LL);
+    }
+    else
+    {
+        int wavEstimate = estimate - atmEstimate;
+        // reduce wave estimate due to land overlapping by average of 40%
+        wavEstimate = wavEstimate * 0.6;
+        // now adjusted estimate is
+        estimate = atmEstimate + wavEstimate;
+
+        // adjust for packing ~ 65%
+        estimate = estimate * 0.65;
+    }
 
     double estKB = estimate/1024.0;	// size in kb
 	QString ssz;
@@ -1335,19 +1770,46 @@ void DialogLoadGRIB::slotParameterUpdated ()
 	else
         ssz = QString("%1 MB").arg(estKB/1024.0,0,'f',1);
 
+    QString sizeMsg;
     //message if atm model selected but no parameters set
     if (atmEstimate == 0 && cbModel->currentIndex() != 0)
-        slotGribMessage(tr("Size: ≃ ") + ssz + tr(" (max 50 MB) - NOTE: No sfc. or alt. parameters are selected!"));
+        sizeMsg = tr("Size: ≃ ") + ssz + tr(" (max 50 MB) - NOTE: No sfc. or alt. parameters are selected!");
     //message if a wave model is selected but no wave parameter is ticked
     else if (cbWvModel->currentIndex() != 0
              && !chkWaveSig->isChecked()
              && !chkWaveSwell->isChecked()
-             && !chkWaveWind->isChecked())
-        slotGribMessage(tr("Size: ≃ ") + ssz + tr(" (max 50 MB) - NOTE: No wave parameters are selected!"));
+             && !chkWaveWind->isChecked()
+             && !(chkWaveTotal->isEnabled() && chkWaveTotal->isChecked())
+             && !(chkWaveModelWind->isEnabled() && chkWaveModelWind->isChecked()))
+        sizeMsg = tr("Size: ≃ ") + ssz + tr(" (max 50 MB) - NOTE: No wave parameters are selected!");
     else
-        slotGribMessage(tr("Size: ≃ ") + ssz + tr(" (max 50 MB)"));
+        sizeMsg = tr("Size: ≃ ") + ssz + tr(" (max 50 MB)");
     
-    if (estimate == 0 || estKB > 51200)
+    // Size cap: 50 MB in general. Direct DWD wave downloads are whole files
+    // fetched straight from DWD (there is no intermediate server to protect),
+    // so their cap is 100 MB, above the largest case tested (GWAM, 1 day, all
+    // wave parameters including total waves: about 93 MB).
+    // Same 100 MB cap for ICON-EU + GWAM/EWAM (DwdComboProvider) and for
+    // ICON-EU or ICON alone (DwdIconProvider, also straight from DWD;
+    // pressure levels and Skew-T data make bigger files).
+    // ECMWF open data likewise (EcmwfProvider).
+    const double maxKB = (dwdDirect || dwdCombo || iconDirect || ecmwfDirect) ? 102400 : 51200;
+    // MFWAM: the size is what is downloaded and has no cap; a large request
+    // is confirmed in slotBtOK()
+    if (mfwamDirect)
+        sizeMsg = (estimate > 0)
+                ? tr("Size: ≃ ") + ssz + tr(" - download (%1° grid)").arg(mfwamGrid)
+                : tr("Size: ≃ ") + ssz + tr(" - NOTE: No wave parameters are selected!");
+    if (mfDirect)
+        sizeMsg = tr("Size: ≃ ") + ssz;
+    else if (dwdDirect || dwdCombo || iconDirect || ecmwfDirect)
+        sizeMsg.replace("50 MB", "100 MB");
+    if (ecmwfDirect && ecmwfDownloadMB > 0)
+        sizeMsg += tr(" - download ≃ %1 MB of global fields")
+                   .arg(ecmwfDownloadMB, 0, 'f', 0);
+    slotGribMessage(sizeMsg);
+
+    if (estimate == 0 || (!mfDirect && !mfwamDirect && estKB > maxKB))
         btOK->setEnabled(false);
     else
         btOK->setEnabled(true);
@@ -1356,6 +1818,18 @@ void DialogLoadGRIB::slotParameterUpdated ()
 void DialogLoadGRIB::slotBtOK()
 {
     setCursor(Qt::WaitCursor);
+    // MFWAM downloads whole messages for every step: a large request is
+    // confirmed first, with its cost
+    if (MfwamProvider::handles(atmosphericModel, waveModel) && mfwamEstimateMB > 100.0) {
+        const int answer = QMessageBox::question(this, tr("Large download"),
+                tr("This request will download about %1 MB. Continue?")
+                    .arg(mfwamEstimateMB, 0, 'f', 0),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes) {
+            unsetCursor();
+            return;
+        }
+    }
     btCancel->setText(tr("Stop"));
     loadInProgress = true;
     btOK->setEnabled(false);
@@ -1393,7 +1867,9 @@ void DialogLoadGRIB::slotBtOK()
                     waveModel,
                     chkWaveSig->isChecked(),
                     chkWaveSwell->isChecked(),
-                    chkWaveWind->isChecked()
+                    chkWaveWind->isChecked(),
+                    chkWaveTotal->isEnabled() && chkWaveTotal->isChecked(),
+                    chkWaveModelWind->isEnabled() && chkWaveModelWind->isChecked()
 
 				);
 }
@@ -1440,6 +1916,20 @@ void DialogLoadGRIB::setZone (double x0, double y0, double x1, double y1)
     if (y0 > y1)  { tmp=y0; y0=y1; y1=tmp; }
 //    DBG("After checking x0 > x1 etc: %f, %f,   %f, %f", x0, y0, x1, y1);
 
+    // Show longitudes in -180..180. An area crossing 180 degrees
+    // is displayed with West greater than East.
+    double width = x1 - x0;
+    if (width >= 359) {
+        x0 = -180;
+        x1 = 180;
+    }
+    else {
+        x0 -= 360 * floor((x0 + 180) / 360);
+        x1 = x0 + width;
+        if (x1 > 180)
+            x1 -= 360;
+    }
+
     sbNorth->setValue ( y1 );
     sbSouth->setValue ( y0 );
     sbWest->setValue  ( x0 );
@@ -1480,14 +1970,14 @@ QFrame *DialogLoadGRIB::createFrameButtonsZone(QWidget *parent)
     sbWest = new QDoubleSpinBox(this);
     assert(sbWest);
     sbWest->setDecimals(2);
-    sbWest->setMinimum(-360);
-    sbWest->setMaximum(360);
+    sbWest->setMinimum(-180);
+    sbWest->setMaximum(180);
 //    sbWest->setSuffix(tr(" °E"));
     sbEast = new QDoubleSpinBox(this);
     assert(sbEast);
     sbEast->setDecimals(2);
-    sbEast->setMinimum(-360);
-    sbEast->setMaximum(360);
+    sbEast->setMinimum(-180);
+    sbEast->setMaximum(180);
 //    sbEast->setSuffix(tr(" °E"));
 
     //model combobox
@@ -1500,12 +1990,24 @@ QFrame *DialogLoadGRIB::createFrameButtonsZone(QWidget *parent)
     cbModel->setMaxVisibleItems(15);
     ind = Util::getSetting("downloadIndModel", 0).toInt();
     ind = Util::inRange(ind, 0, cbModel->count()-1);
+    // NAM has no download path yet: it would silently return GFS data.
+    // Disable instead of remove, the selection is saved by index.
+    auto *modelItems = qobject_cast<QStandardItemModel *>(cbModel->model());
+    assert(modelItems);
+    for (const char *name : {"NAM CONUS", "NAM CACBN", "NAM PACIFIC"}) {
+        int i = cbModel->findText(name);
+        assert(i >= 0);
+        modelItems->item(i)->setEnabled(false);
+        modelItems->item(i)->setText(QString("%1 (n/a)").arg(name));
+    }
+    if (!modelItems->item(ind)->isEnabled())
+        ind = 0;
     cbModel->setCurrentIndex(ind);
 
     //Wave model combobox
     cbWvModel = new QComboBox(this);
     assert(cbWvModel);
-    cbWvModel->addItems(QStringList()<< tr("None") << "WW3"<< "GWAM" << "EWAM"  );
+    cbWvModel->addItems(QStringList()<< tr("None") << "WW3"<< "GWAM" << "EWAM" << "ECMWF" << "MFWAM" );
     cbWvModel->setMinimumWidth (sizemin);
     ind = Util::getSetting("downloadIndWaveModel", 0).toInt();
     ind = Util::inRange(ind, 0, cbWvModel->count()-1);
@@ -1667,10 +2169,16 @@ QFrame *DialogLoadGRIB::createFrameButtonsZone(QWidget *parent)
     assert (chkWaveSwell);
     chkWaveWind  = new QCheckBox (tr("Wind waves"));
     assert (chkWaveWind);
+    chkWaveTotal  = new QCheckBox (tr("Mean direction/period"));
+    assert (chkWaveTotal);
+    chkWaveModelWind  = new QCheckBox (tr("Wind (wave model)"));
+    assert (chkWaveModelWind);
 	
     chkWaveSig->setChecked  (Util::getSetting("downoadWaveSig", false).toBool());
     chkWaveSwell->setChecked  (Util::getSetting("downloadWaveSwell", false).toBool());
     chkWaveWind->setChecked  (Util::getSetting("downloadWaveWind", false).toBool());
+    chkWaveTotal->setChecked  (Util::getSetting("downloadWaveTotal", false).toBool());
+    chkWaveModelWind->setChecked  (Util::getSetting("downloadWaveModelWind", false).toBool());
 	
 	//----------------------------------------------------------------
     btOK     = new QPushButton(tr("Download"), this);
@@ -1854,6 +2362,8 @@ QFrame *DialogLoadGRIB::createFrameButtonsZone(QWidget *parent)
         tgrid->addWidget (chkWaveSig, lig++, col, Qt::AlignLeft);
         tgrid->addWidget (chkWaveSwell, lig++, col, Qt::AlignLeft);
         tgrid->addWidget (chkWaveWind, lig++, col, Qt::AlignLeft);
+        tgrid->addWidget (chkWaveTotal, lig++, col, Qt::AlignLeft);
+        tgrid->addWidget (chkWaveModelWind, lig++, col, Qt::AlignLeft);
 		
 
     tabWidget->addTab (tabbox, tr("Wave Data"));

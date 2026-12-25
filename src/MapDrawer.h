@@ -25,6 +25,8 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <memory>
 
 #include "GshhsReader.h"
+#include "MapLines.h"
+#include <functional>
 #include "GisReader.h"
 #include "Projection.h"
 #include "POI.h"
@@ -60,6 +62,15 @@ friend class Terrain;	// TODO (or not) getters setters
 				Projection *proj
 			);
 		
+		// Overview drawn behind the map while dragging or zooming, where
+		// the map image does not reach yet: sea, land, colour map and
+		// coastlines only (at a lower resolution: arrows and labels would
+		// be enlarged). detail: projection whose coastline detail to use;
+		// lineScale: the lines' width factor (the image is enlarged).
+		void draw_Overview (QPainter &pnt, Projection *proj,
+		                    Projection *detail, GriddedPlotter *plotter,
+		                    double lineScale);
+
 		// Cartouche : dates de la prévision courante + infos générales
 		void draw_Cartouche_Gridded (
 					QPainter &pnt, const Projection *proj, 
@@ -79,10 +90,25 @@ friend class Terrain;	// TODO (or not) getters setters
 						const QList<POI*>& lspois );
 
         void	initGraphicsParameters  ();
+
+		// When set, the last map drawn without its lines and labels (sea,
+		// land, colour map): shown scaled while zooming, until the map is
+		// drawn again (scaled lines and text would be thick and blurred)
+		QImage *plainOut = nullptr;
+		// and its lines (coasts, borders, rivers, isolines), with pens
+		// of a fixed width on the screen: drawn over it while zooming
+		MapLines *linesOut = nullptr;
+		MapLabels *labelsOut = nullptr;	// and its city names
 					
 	private:
-		QPixmap     *imgEarth;   // images précalculées pour accélérer l'affichage
-		QPixmap     *imgAll;
+		std::unique_ptr<MapLinesRecorder> linesDev;	// into linesOut
+		QPainter *linesRec = nullptr;
+		void recordLines (const QPen &pen, const std::function<void(QPainter&)> &draw);
+		void beginLines (Projection *proj);
+		void endLines ();
+		// QImage, not QPixmap: the map is drawn in a background thread
+		QImage      *imgEarth;   // images précalculées pour accélérer l'affichage
+		QImage      *imgAll;
 		
 		std::shared_ptr<GshhsReader> gshhsReader;
 		
